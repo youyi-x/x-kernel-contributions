@@ -1,0 +1,478 @@
+diff --git a/fs/filesystems/procfs/docs/design.md b/fs/filesystems/procfs/docs/design.md
+index fab5ec267cc15be09c3f24a680d019aa11fa2d0b..e4d320383d2857f5ccd6c1a32d1ce3160aec9d30 100644
+--- a/fs/filesystems/procfs/docs/design.md
++++ b/fs/filesystems/procfs/docs/design.md
+@@ -364,17 +364,19 @@ the live limit only after validation succeeds.
+ 
+ ## Calling Constraints and Execution Context
+ 
+-Task `status` renders UID/GID columns from one immutable objective credential
+-snapshot of the selected thread (`Thread::real_cred`), in real, effective,
+-saved-set, and filesystem order. The process leader and per-thread paths share
+-this iterator; neither substitutes the reader's credentials. Cloning the
+-credential `Arc` releases its read lock before formatting. The existing
+-`SeqFile` buffer generates one status record on first read, then serves its
+-remaining bytes across short reads. A zero-offset read regenerates the record;
+-opening alone does not capture credentials. No procfs credential cache is added,
+-and unrelated fields are not a globally atomic task snapshot. Stored credential IDs are in initial-user-namespace coordinates; the `status`
+-formatter projects `Uid:`/`Gid:` through `Kuid::to_inside`/`Kgid::to_inside`
+-into the reader's user namespace and renders unmapped IDs as 65534.
++Task `status` renders UID/GID columns and supplementary groups from one immutable
++objective credential snapshot of the selected thread (`Thread::real_cred`).
++The UID/GID column order is real, effective, saved-set, and filesystem. The
++process leader and per-thread paths share this iterator. Cloning the credential
++`Arc` releases its read lock before formatting. The iterator samples the task
++on the first read and formats `Groups:` in bounded records, preserving one
++line with Linux's trailing space. Short reads continue with the same sample.
++A zero-offset read regenerates it. Opening alone does not capture credentials,
++and unrelated fields are not a globally atomic task snapshot. Stored
++credential IDs are in initial-user-namespace coordinates. The `status`
++formatter projects `Uid:`, `Gid:`, and `Groups:` through
++`Kuid::to_inside`/`Kgid::to_inside` into the reader's user namespace and
++renders unmapped IDs as 65534.
+ The same record renders `CapInh`/`CapPrm`/`CapEff` from that credential,
+ `CapBnd`/`CapAmb` from its bounding and ambient sets, and the thread's
+ `NoNewPrivs` flag plus `Seccomp` mode (`SECCOMP_MODE_*` number) and the
+diff --git a/fs/filesystems/procfs/docs/security.md b/fs/filesystems/procfs/docs/security.md
+index 1213a13baff743dc67ca58ec2d20be3bb8e31427..a4f83c30a4007fda59c8d4983aec8edcb63664c9 100644
+--- a/fs/filesystems/procfs/docs/security.md
++++ b/fs/filesystems/procfs/docs/security.md
+@@ -265,17 +265,15 @@ Existing visibility, credential, and maps-lifetime rules remain independent.
+ ## Thread Safety
+ 
+ Status credential columns describe the retained target thread, using one
+-objective `Cred` snapshot for both UID and GID. No reader-credential fallback is
+-used when a target disappears: existing weak-upgrade failure remains `ESRCH`.
+-An intentionally retained task can still expose its last credential snapshot.
+-The status iterator keeps only a weak task reference. A record already generated
+-by `SeqFile` is retained until consumed; short reads cannot mix old UID columns
+-with new GID columns. Rewind regenerates the record, and a reclaimed target then
+-returns `ESRCH` through `SeqIterator::try_show`. Opening does not pin the task or
+-freeze credentials for the lifetime of the descriptor.
+-The snapshot is diagnostic information, not authorization for a later action;
+-existing VFS permissions and the absence of local ptrace-style filtering remain
+-unchanged. Only initial-user-namespace numeric IDs are currently supported.
++objective `Cred` snapshot for UID, GID, and supplementary groups. The target
++is held by a weak task reference. The iterator retains the captured credential
++while emitting bounded records for the status text, so short reads see one
++sample. Rewind discards the sample. If the target has been reclaimed,
++`SeqIterator::try_start` returns `ESRCH` on the next attempt to sample it.
++Opening does not pin the task or capture its credentials.
++The snapshot is diagnostic information, not authorization for a later action.
++Stored IDs use initial-user-namespace coordinates. The formatter projects IDs
++into the reader's namespace, including the unmapped-ID fallback for groups.
+ 
+ `fs/kvfs/src/seq_file.rs` (repository-relative) requires `SeqIterator: Send` and
+ serializes each open iterator with a mutex. Procfs provides no extra unsafe
+diff --git a/fs/filesystems/procfs/src/task_nodes/root.rs b/fs/filesystems/procfs/src/task_nodes/root.rs
+index a614bce2fda37358c8f3317a3227c2894aa64ad3..0968d0d606f2e14023456fdba5273a155da4f06f 100644
+--- a/fs/filesystems/procfs/src/task_nodes/root.rs
++++ b/fs/filesystems/procfs/src/task_nodes/root.rs
+@@ -130,33 +130,74 @@ impl SimpleDirOps for ProcessTaskDir {
+     }
+ }
+ 
+-// One status rendering is one sequential record. SeqFile owns unread bytes;
+-// the inode and iterator retain only a weak target, never a credential cache.
++// A task may have tens of thousands of groups. Bound each seq_file buffer
++// expansion while keeping one credential snapshot across short reads.
++const STATUS_GROUPS_PER_RECORD: usize = 64;
++
++enum StatusRecord {
++    Identity,
++    Groups(usize),
++    Details,
++}
++
+ struct StatusIter {
+     task: WeakKtaskRef,
+     observer_ns: Option<Arc<PidNamespace>>,
++    status: Option<TaskStatus>,
++    next_record: Option<StatusRecord>,
+ }
+ 
+ impl SeqIterator for StatusIter {
+-    type Item = ();
++    type Item = StatusRecord;
+ 
+-    fn rewind(&mut self) {}
++    fn rewind(&mut self) {
++        self.status = None;
++        self.next_record = None;
++    }
+ 
+     fn start(&mut self) -> Option<Self::Item> {
+-        Some(())
++        self.try_start().ok().flatten()
++    }
++
++    fn try_start(&mut self) -> VfsResult<Option<Self::Item>> {
++        let task = upgrade_task(&self.task)?;
++        self.status = Some(TaskStatus::capture(&task, self.observer_ns.as_ref()));
++        self.next_record = Some(StatusRecord::Groups(0));
++        Ok(Some(StatusRecord::Identity))
+     }
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+-        None
++        let Some(record) = self.next_record.take() else {
++            self.status = None;
++            return None;
++        };
++        if let StatusRecord::Groups(start) = record {
++            let count = self.status.as_ref()?.cred.supplementary_groups().len();
++            let next = start + STATUS_GROUPS_PER_RECORD;
++            self.next_record = Some(if next < count {
++                StatusRecord::Groups(next)
++            } else {
++                StatusRecord::Details
++            });
++        }
++        Some(record)
+     }
+ 
+     fn show(&self, item: &Self::Item, buf: &mut String) -> fmt::Result {
+         self.try_show(item, buf).map_err(|_| fmt::Error)
+     }
+ 
+-    fn try_show(&self, _item: &Self::Item, buf: &mut String) -> VfsResult<()> {
+-        let task = upgrade_task(&self.task)?;
+-        buf.push_str(&task_status(&task, self.observer_ns.as_ref())?);
++    fn try_show(&self, item: &Self::Item, buf: &mut String) -> VfsResult<()> {
++        let status = self.status.as_ref().ok_or(VfsError::BadState)?;
++        match *item {
++            StatusRecord::Identity => push_status_identity(buf, status),
++            StatusRecord::Groups(start) => {
++                let end = (start + STATUS_GROUPS_PER_RECORD)
++                    .min(status.cred.supplementary_groups().len());
++                push_status_groups(buf, status, start, end);
++            }
++            StatusRecord::Details => push_status_details(buf, status)?,
++        }
+         Ok(())
+     }
+ }
+@@ -216,6 +257,7 @@ impl TaskStatus {
+     }
+ }
+ 
++#[cfg(unittest)]
+ fn task_status(task: &KtaskRef, observer_ns: Option<&Arc<PidNamespace>>) -> VfsResult<String> {
+     format_task_status(&TaskStatus::capture(task, observer_ns))
+ }
+@@ -228,8 +270,21 @@ fn local_gid(status: &TaskStatus, gid: u32) -> u32 {
+     kvfs::Kgid::from_raw(gid).to_inside(&status.reader_user_ns)
+ }
+ 
++#[cfg(unittest)]
+ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
+-    let domain = CpuTextDomain::runtime().map_err(crate::cpu_text_error::map_cpu_text)?;
++    let mut out = String::new();
++    push_status_identity(&mut out, status);
++    push_status_groups(
++        &mut out,
++        status,
++        0,
++        status.cred.supplementary_groups().len(),
++    );
++    push_status_details(&mut out, status)?;
++    Ok(out)
++}
++
++fn push_status_identity(out: &mut String, status: &TaskStatus) {
+     let stat = &status.stat;
+     // Linux prints "S (sleeping)": parsers key on the letter and the wording is
+     // for whoever reads the file, so both are emitted as in fs/proc/array.c.
+@@ -240,20 +295,16 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
+         _ => "unknown",
+     };
+ 
+-    let mut out = String::new();
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("Name:\t{}", escape_status_name(&stat.comm)),
+     );
++    push_status_line(out, format_args!("State:\t{} ({})", stat.state, state_name));
++    push_status_line(out, format_args!("Tgid:\t{}", status.tgid));
++    push_status_line(out, format_args!("Pid:\t{}", stat.pid));
++    push_status_line(out, format_args!("PPid:\t{}", stat.ppid));
+     push_status_line(
+-        &mut out,
+-        format_args!("State:\t{} ({})", stat.state, state_name),
+-    );
+-    push_status_line(&mut out, format_args!("Tgid:\t{}", status.tgid));
+-    push_status_line(&mut out, format_args!("Pid:\t{}", stat.pid));
+-    push_status_line(&mut out, format_args!("PPid:\t{}", stat.ppid));
+-    push_status_line(
+-        &mut out,
++        out,
+         format_args!(
+             "Uid:\t{}\t{}\t{}\t{}",
+             local_uid(status, status.cred.ruid()),
+@@ -263,7 +314,7 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
+         ),
+     );
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!(
+             "Gid:\t{}\t{}\t{}\t{}",
+             local_gid(status, status.cred.rgid()),
+@@ -272,72 +323,85 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
+             local_gid(status, status.cred.fsgid())
+         ),
+     );
++}
++
++fn push_status_groups(out: &mut String, status: &TaskStatus, start: usize, end: usize) {
++    let groups = status.cred.supplementary_groups();
++    if start == 0 {
++        out.push_str("Groups:\t");
++    }
++    for &gid in &groups[start..end] {
++        let _ = write!(out, "{} ", local_gid(status, gid));
++    }
++    if end == groups.len() {
++        // Linux preserves one trailing space even with an empty group list.
++        if groups.is_empty() {
++            out.push(' ');
++        }
++        out.push('\n');
++    }
++}
++
++fn push_status_details(out: &mut String, status: &TaskStatus) -> VfsResult<()> {
++    let domain = CpuTextDomain::runtime().map_err(crate::cpu_text_error::map_cpu_text)?;
++    let stat = &status.stat;
+     // Linux's `proc_pid_status()` emits `VmSize` only when the task has an
+     // address space; do not turn an absent MM into a misleading `0 kB` line.
+     if let Some(vsize) = stat.vsize {
+         // Linux `task_mem()` uses `seq_put_decimal_ull_width(..., 8)`, i.e.
+         // a right-aligned decimal field followed by a literal " kB".
+-        push_status_line(&mut out, format_args!("VmSize:\t{:>8} kB", vsize / 1024));
+-    }
+-    push_status_line(&mut out, format_args!("Threads:\t{}", stat.num_threads));
+-    push_status_line(&mut out, format_args!("SigPnd:\t{:016x}", stat.signal));
+-    push_status_line(
+-        &mut out,
+-        format_args!("ShdPnd:\t{:016x}", status.shared_pending),
+-    );
+-    push_status_line(&mut out, format_args!("SigBlk:\t{:016x}", stat.blocked));
+-    push_status_line(&mut out, format_args!("SigIgn:\t{:016x}", stat.sigignore));
+-    push_status_line(&mut out, format_args!("SigCgt:\t{:016x}", stat.sigcatch));
++        push_status_line(out, format_args!("VmSize:\t{:>8} kB", vsize / 1024));
++    }
++    push_status_line(out, format_args!("Threads:\t{}", stat.num_threads));
++    push_status_line(out, format_args!("SigPnd:\t{:016x}", stat.signal));
++    push_status_line(out, format_args!("ShdPnd:\t{:016x}", status.shared_pending));
++    push_status_line(out, format_args!("SigBlk:\t{:016x}", stat.blocked));
++    push_status_line(out, format_args!("SigIgn:\t{:016x}", stat.sigignore));
++    push_status_line(out, format_args!("SigCgt:\t{:016x}", stat.sigcatch));
+     // Linux `task_cap()` / `task_seccomp()`: capability sets and the sandbox
+     // state of the target task, using the kernel's `%016llx` layout. The
+     // capability sets are read from the same immutable `cred` the `Uid:`/`Gid:`
+     // lines use, so they need no separate snapshot fields.
+     let capabilities = status.cred.capabilities();
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("CapInh:\t{:016x}", capabilities.inheritable().bits()),
+     );
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("CapPrm:\t{:016x}", capabilities.permitted().bits()),
+     );
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("CapEff:\t{:016x}", capabilities.effective().bits()),
+     );
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("CapBnd:\t{:016x}", status.cred.cap_bounding().bits()),
+     );
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("CapAmb:\t{:016x}", status.cred.cap_ambient().bits()),
+     );
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("NoNewPrivs:\t{}", u8::from(status.no_new_privs)),
+     );
+-    push_status_line(&mut out, format_args!("Seccomp:\t{}", status.seccomp_mode));
++    push_status_line(out, format_args!("Seccomp:\t{}", status.seccomp_mode));
+     push_status_line(
+-        &mut out,
++        out,
+         format_args!("Seccomp_filters:\t{}", status.seccomp_filters),
+     );
+     // Linux renders these with `%*pb` / `cpumask_pr_args` over the runtime
+     // `nr_cpu_ids`, not over the compile-time `NR_CPUS` capacity.
+-    push_cpu_line(&mut out, "Cpus_allowed:\t", status.cpumask, &domain, false)?;
+-    push_cpu_line(
+-        &mut out,
+-        "Cpus_allowed_list:\t",
+-        status.cpumask,
+-        &domain,
+-        true,
+-    )?;
++    push_cpu_line(out, "Cpus_allowed:\t", status.cpumask, &domain, false)?;
++    push_cpu_line(out, "Cpus_allowed_list:\t", status.cpumask, &domain, true)?;
+     // X-Kernel currently models a single memory node and has no mempolicy.
+     // Linux parsers expect the mask/list pair, so report that sole node rather
+     // than inventing per-task NUMA state.
+-    push_status_line(&mut out, format_args!("Mems_allowed:\t1"));
+-    push_status_line(&mut out, format_args!("Mems_allowed_list:\t0"));
+-    Ok(out)
++    push_status_line(out, format_args!("Mems_allowed:\t1"));
++    push_status_line(out, format_args!("Mems_allowed_list:\t0"));
++    Ok(())
+ }
+ 
+ fn push_cpu_line(
+@@ -1617,6 +1681,8 @@ impl SimpleDirOps for ThreadDir {
+                         Ok(StatusIter {
+                             task: task_weak.clone(),
+                             observer_ns: observer_ns.clone(),
++                            status: None,
++                            next_record: None,
+                         })
+                     }
+                 }),
+diff --git a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+index caffa60180c60356466b90ede996c2d082929416..dbcf12ad7fd49799d4bda42182f3856415a14856 100644
+--- a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
++++ b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+@@ -158,7 +158,7 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
+     assert!(status.contains("Pid:\t34\n"));
+     assert!(status.contains("PPid:\t9\n"));
+     assert!(status.contains("Uid:\t0\t0\t0\t0\n"));
+-    assert!(status.contains("Gid:\t0\t0\t0\t0\n"));
++    assert!(status.contains("Gid:\t0\t0\t0\t0\nGroups:\t \n"));
+     assert!(status.contains("VmSize:\t    8192 kB\n"));
+     assert!(status.contains("Threads:\t3\n"));
+     assert!(status.contains("SigPnd:\t0000000000000100\n"));
+@@ -198,6 +198,38 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
+     assert!(status.contains(&alloc::format!("Cpus_allowed_list:\t{list}\n")));
+ }
+ 
++#[def_test]
++fn test_task_status_projects_supplementary_groups_to_the_reader_namespace() {
++    let parent = kcred::initial_user_namespace();
++    let reader_namespace = kcred::UserNamespace::new_child(&parent, 1000, 1000, false).unwrap();
++    let writer = kcred::Cred::new(1000, 1000).with_user_namespace(reader_namespace.clone());
++    reader_namespace.set_setgroups_allowed(false).unwrap();
++    reader_namespace
++        .write_gid_map(
++            &writer,
++            &writer,
++            alloc::vec![kcred::IdMapExtent::new(0, 1000, 1).unwrap()],
++        )
++        .unwrap();
++    let mut cred = kcred::Cred::new(1000, 1000);
++    cred.set_supplementary_groups(alloc::vec![1001, 1000]);
++
++    let status = format_task_status(&TaskStatus {
++        stat: TaskStat::default(),
++        tgid: 12,
++        reader_user_ns: reader_namespace,
++        cred: Arc::new(cred),
++        seccomp_mode: 0,
++        seccomp_filters: 0,
++        no_new_privs: false,
++        shared_pending: 0,
++        cpumask: KCpuMask::new(),
++    })
++    .unwrap();
++
++    assert!(status.contains("Gid:\t0\t0\t0\t0\nGroups:\t0 65534 \n"));
++}
++
+ #[def_test]
+ fn test_task_status_escapes_name_like_linux() {
+     let status = format_task_status(&TaskStatus {
+@@ -281,6 +313,7 @@ fn test_task_status_uses_linux_subset_field_order() {
+             "PPid",
+             "Uid",
+             "Gid",
++            "Groups",
+             "VmSize",
+             "Threads",
+             "SigPnd",
+@@ -529,7 +562,11 @@ fn test_status_reader_credential_change_does_not_retarget_snapshot() {
+ #[def_test(user, serial)]
+ fn test_status_vfs_process_and_thread_paths_render_selected_credentials() {
+     let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(71, 81));
+-    let target = status_credential_target(status_distinct_ids(), false).unwrap();
++    let mut cred = status_distinct_ids();
++    // Exceeds one seq record so both paths must preserve the field boundary.
++    let groups = (2000..2100).collect::<Vec<u32>>();
++    cred.set_supplementary_groups(groups.clone());
++    let target = status_credential_target(cred, false).unwrap();
+     let root = status_test_root();
+     let thread = target.task().as_thread();
+     for name in [
+@@ -540,14 +577,28 @@ fn test_status_vfs_process_and_thread_paths_render_selected_credentials() {
+         let text = read_status(&file).unwrap();
+         assert_eq!(status_id_columns(&text, "Uid:"), Some([101, 0, 103, 104]));
+         assert_eq!(status_id_columns(&text, "Gid:"), Some([201, 202, 203, 204]));
++        let group_field = text
++            .lines()
++            .find_map(|line| line.strip_prefix("Groups:\t"))
++            .unwrap();
++        assert!(group_field.ends_with(' '));
++        assert_eq!(
++            group_field
++                .split_ascii_whitespace()
++                .map(|group| group.parse::<u32>().unwrap())
++                .collect::<Vec<_>>(),
++            groups
++        );
+         assert!(text.contains(&alloc::format!("Pid:\t{}\n", thread.tid())));
+     }
+     assert_eq!(kprocess::current_real_cred().ruid(), 71);
+ }
+ 
+ #[def_test(user, serial)]
+-fn test_status_partial_reads_keep_one_record_and_rewind_refreshes_credentials() {
+-    let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(7, 8));
++fn test_status_partial_reads_keep_one_snapshot_and_rewind_refreshes_credentials() {
++    let mut cred = kcred::Cred::new(7, 8);
++    cred.set_supplementary_groups(alloc::vec![3, 9]);
++    let _reader = ScopedStatusReaderCred::install(cred);
+     let target = ktask::current();
+     let root = status_test_root();
+     let pid = target.as_thread().process().pid();
+@@ -560,21 +611,26 @@ fn test_status_partial_reads_keep_one_record_and_rewind_refreshes_credentials()
+     assert_eq!(first.read(&mut prefix).unwrap(), split);
+ 
+     // Change both contents and width after the first record has started.
+-    let _changed = ScopedStatusReaderCred::install(kcred::Cred::new(1234567890, 987654321));
++    let mut new_cred = kcred::Cred::new(1234567890, 987654321);
++    new_cred.set_supplementary_groups(alloc::vec![11, 19]);
++    let _changed = ScopedStatusReaderCred::install(new_cred);
+     let mut observed = alloc::string::String::from_utf8(prefix).unwrap();
+     observed.push_str(&read_status(&first).unwrap());
+     assert_eq!(status_id_columns(&observed, "Uid:"), Some([7; 4]));
+     assert_eq!(status_id_columns(&observed, "Gid:"), Some([8; 4]));
++    assert!(observed.contains("\nGroups:\t3 9 \n"));
+ 
+     // Each open has its own read state; contents are not frozen at open.
+     let newer = read_status(&not_yet_read).unwrap();
+     assert_eq!(status_id_columns(&newer, "Uid:"), Some([1234567890; 4]));
+     assert_eq!(status_id_columns(&newer, "Gid:"), Some([987654321; 4]));
++    assert!(newer.contains("\nGroups:\t11 19 \n"));
+ 
+     assert_eq!(first.llseek(0, 0).unwrap(), 0);
+     let rewound = read_status(&first).unwrap();
+     assert_eq!(status_id_columns(&rewound, "Uid:"), Some([1234567890; 4]));
+     assert_eq!(status_id_columns(&rewound, "Gid:"), Some([987654321; 4]));
++    assert!(rewound.contains("\nGroups:\t11 19 \n"));
+ }
+ 
+ #[def_test(user, serial)]

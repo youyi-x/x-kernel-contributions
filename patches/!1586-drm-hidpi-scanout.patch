@@ -1,0 +1,445 @@
+diff --git a/io/drmdevice/docs/design.md b/io/drmdevice/docs/design.md
+index 33a8b055225adfba865b22fd558a6f7d9c451fb9..3fc7cfcab577689d39038c5c42886f22720b608e 100644
+--- a/io/drmdevice/docs/design.md
++++ b/io/drmdevice/docs/design.md
+@@ -216,6 +216,10 @@ display before it overwrites the pixels.
+   GemObject retains that holder through Arc<PageRef> and stores length_bytes for
+   its requested page-aligned pixel range. Exact allocation returns unused backing
+   before publication. mmap and host resource lengths keep using length_bytes.
++  The 32 MiB local backing limit covers 2560 × 1440 and 3840 × 2160 at 32bpp.
++  A live whole-object dumb export can reuse its original resource, VMA offset,
++  and reservation on the same card. Guest blob backing and PRIME imports that
++  construct a new object retain their independent 8 MiB limits.
+ - Handles are per open file (`file_priv->object_idr`): `DESTROY_DUMB`,
+   `GEM_CLOSE`, `MAP_DUMB` and `mmap` only accept the file's own handles, and
+   `release()` drops whatever is left.
+diff --git a/io/drmdevice/docs/security.md b/io/drmdevice/docs/security.md
+index 2979f44394a70e8ee5d73576e6ccf3e541d4082d..e3fd04cefa42af63f0560ecc8138a6c92948219b 100644
+--- a/io/drmdevice/docs/security.md
++++ b/io/drmdevice/docs/security.md
+@@ -56,6 +56,12 @@ short, non-blocking and free of sleepable locks.
+   total, is refused with `ENOMEM` before the property and value arrays are
+   fetched. The count arithmetic uses `checked_add`, so a hostile count cannot
+   wrap into a small allocation.
++- The local dumb-backing limit is 32 MiB. User-controlled geometry is checked
++  before page rounding and fallible contiguous allocation. The larger limit
++  applies to PRIME only when the export names the complete live, owned dumb
++  object on the same card, so reuse needs no backing allocation or imported
++  resource. Guest blob backing and imports that create a GEM object keep the
++  8 MiB limits.
+ - Blob copy-out always writes the required length back. Bytes are copied only
+   when the supplied length exactly matches the blob; a short or oversized buffer
+   is a successful size probe that copies nothing, while an unknown id is
+diff --git a/io/drmdevice/src/abi/consts.rs b/io/drmdevice/src/abi/consts.rs
+index 890829a2d744602e60fa511b404f2d63bf50f4e6..e7e291c288ef5cf1e937d6de2d3b17256e57bf34 100644
+--- a/io/drmdevice/src/abi/consts.rs
++++ b/io/drmdevice/src/abi/consts.rs
+@@ -335,7 +335,13 @@ pub(crate) const FIRST_DUMB_HANDLE: u32 = 1;
+ /// First 3D context id handed to a client.
+ pub(crate) const FIRST_CONTEXT_ID: u32 = 1;
+ pub(crate) const FIRST_FB_ID: u32 = 1;
+-pub(crate) const DUMB_BUFFER_MAX_SIZE: usize = 8 * 1024 * 1024;
++/// Contiguous backing for a local scanout, including 3840 × 2160 at 32bpp.
++pub(crate) const DUMB_BUFFER_MAX_SIZE: usize = 32 * 1024 * 1024;
++
++/// Guest backing allowed for a virtio-gpu blob allocation.
++pub(crate) const GUEST_BLOB_MAX_SIZE: usize = 8 * 1024 * 1024;
++/// Backing allowed when PRIME has to create an object over another export.
++pub(crate) const PRIME_IMPORT_MAX_SIZE: usize = 8 * 1024 * 1024;
+ 
+ pub(crate) const SUPPORTED_FORMATS: &[u32] = &[DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888];
+ 
+diff --git a/io/drmdevice/src/gem.rs b/io/drmdevice/src/gem.rs
+index e4e6f66191d2d0903e4d2d53cdfe3d9473963c86..b4304d560ab03a395e15cbf9420c1b247452dd88 100644
+--- a/io/drmdevice/src/gem.rs
++++ b/io/drmdevice/src/gem.rs
+@@ -152,16 +152,18 @@ pub(crate) struct GemObject {
+ impl GemObject {
+     /// Allocates zeroed contiguous backing and creates the scanout resource.
+     ///
+-    /// Geometry validation belongs to the ioctl layer; this function only
+-    /// assumes `width`/`height` are non-zero and `width * 4 * height` fits.
++    /// The ioctl validates supported geometry and format. This function
++    /// checks the byte size and reports `ENOMEM` if the buffer is too large
++    /// or its contiguous pages cannot be allocated.
+     pub(crate) fn create(dev: &DrmDevice, width: u32, height: u32) -> DrmResult<Arc<Self>> {
+         let pitch = width.checked_mul(4).ok_or(DrmError::InvalidInput)?;
+-        let size_bytes = (pitch as u64)
+-            .checked_mul(height as u64)
++        let size_bytes = u64::from(pitch)
++            .checked_mul(u64::from(height))
+             .ok_or(DrmError::InvalidInput)?;
+-        if size_bytes as usize > DUMB_BUFFER_MAX_SIZE {
++        if size_bytes > DUMB_BUFFER_MAX_SIZE as u64 {
+             return Err(DrmError::NoMemory);
+         }
++        // The ceiling is page-aligned and fits usize, so rounding cannot overflow.
+         let length_bytes = (size_bytes as usize).next_multiple_of(PAGE_SIZE_4K);
+         let pages = alloc_zeroed_pages_exact_ref(
+             length_bytes / PAGE_SIZE_4K,
+@@ -198,7 +200,7 @@ impl GemObject {
+     /// A blob has no scanout geometry: its size is the userspace request, and
+     /// the object's spec only names the pitch the linear mapping exposes.
+     pub(crate) fn create_blob_backing(dev: &DrmDevice, size_bytes: usize) -> DrmResult<Arc<Self>> {
+-        if size_bytes == 0 || size_bytes > DUMB_BUFFER_MAX_SIZE {
++        if size_bytes == 0 || size_bytes > GUEST_BLOB_MAX_SIZE {
+             return Err(DrmError::InvalidInput);
+         }
+         let spec = ResourceSpec {
+@@ -338,34 +340,16 @@ impl GemObject {
+         self.blob_mem.store(blob_mem, Ordering::Relaxed);
+     }
+ 
+-    /// Creates this card's object for an imported dma-buf.
++    /// Creates a new GEM object for a validated DRM export.
+     ///
+-    /// The import resolves to the same object the card already holds for that
+-    /// buffer, as `drm_gem_prime_import` does through the exporter's
+-    /// attachment lookup: the caller gets the existing object's mapping offset
+-    /// and the option to reuse its handle, and no second import is recorded.
+-    ///
+-    /// The import is recorded as an attachment on the dma-buf; the object owns
+-    /// it, so the attachment is detached exactly when the last reference to the
+-    /// imported memory goes away.
+-    pub(crate) fn import(
++    /// The new object owns its attachment until the last reference goes away.
++    /// Repeat imports on the card share the attachment's mmap offset.
++    fn import(
+         dev: &DrmDevice,
+         buf: &DmaBuf,
+         spec: ResourceSpec,
+         length_bytes: usize,
+-    ) -> DrmResult<(Arc<Self>, bool)> {
+-        // `drm_gem_prime_import` fast path: a buffer exported by this very
+-        // device resolves to the exporting object, so the resource id (and the
+-        // host resource the exporter rendered into) is shared instead of a
+-        // second object being created over the same pages.
+-        if let Some(exporter) = buf.exporter.as_ref().and_then(Weak::upgrade)
+-            && exporter
+-                .device
+-                .upgrade()
+-                .is_some_and(|owner| owner.card_id() == dev.card_id())
+-        {
+-            return Ok((exporter, true));
+-        }
++    ) -> DrmResult<Arc<Self>> {
+         let attachment = buf.attach_to(dev.card_id(), |size| dev.allocate_mmap_offset(size))?;
+         let offset_bytes = attachment.offset_bytes();
+         let is_fresh = attachment.is_fresh();
+@@ -400,7 +384,7 @@ impl GemObject {
+                 return Err(error);
+             }
+         };
+-        Ok((object, is_fresh))
++        Ok(object)
+     }
+ 
+     /// Creates this card's object over a window of another export's memory.
+@@ -422,7 +406,7 @@ impl GemObject {
+             return Err(DrmError::InvalidInput);
+         }
+         let length_bytes = window.len_bytes;
+-        if length_bytes > DUMB_BUFFER_MAX_SIZE
++        if length_bytes > PRIME_IMPORT_MAX_SIZE
+             || !window.phys_start.as_usize().is_multiple_of(PAGE_SIZE_4K)
+         {
+             return Err(DrmError::InvalidInput);
+@@ -846,13 +830,11 @@ impl Ioctl for DrmPrimeFdToHandle {
+     }
+ }
+ 
+-/// Imports this card's own export onto a new handle.
++/// Imports a DRM export, reusing the original object when it still belongs to this card.
+ ///
+-/// The buffer's memory is this card's own allocation, so the object is built
+-/// directly over it: same pages, same reservation. Matching by identity is what
+-/// tells "the buffer this card exported" from "a buffer that happens to look
+-/// alike"; the slot keeps the exporter's buffer alive for the whole call.
+-fn import_own_buffer(
++/// A whole, live, local dumb buffer can reuse its original scanout resource at
++/// the local size limit. Imports that create an object still use the PRIME limit.
++pub(crate) fn import_own_buffer(
+     dev: &DrmDevice,
+     file: &Arc<DrmFile>,
+     prime: &mut DrmPrimeFdToHandle,
+@@ -865,7 +847,33 @@ fn import_own_buffer(
+         .as_any()
+         .downcast_ref::<DmaBuf>()
+         .ok_or(DrmError::InvalidInput)?;
+-    let spec = imported_spec(own)?;
++    let exporter = own
++        .exporter
++        .as_ref()
++        .and_then(Weak::upgrade)
++        .filter(|object| {
++            object
++                .device
++                .upgrade()
++                .is_some_and(|owner| core::ptr::eq(owner.as_ref(), dev))
++        });
++    // Only an existing scanout can use the local limit here. Reusing it
++    // neither allocates pages nor creates a resource over an imported window.
++    let length = own.backing.length;
++    let max_size = if exporter.as_ref().is_some_and(|object| {
++        object.memory_range() == (own.backing.start, length)
++            && object.memory.owned_pages().is_some()
++            && object.width() == own.width
++            && object.height() == own.height
++            && !object.is_host_rendered()
++            && object.blob_mem() == 0
++            && object.resource().is_ok()
++    }) {
++        DUMB_BUFFER_MAX_SIZE
++    } else {
++        PRIME_IMPORT_MAX_SIZE
++    };
++    let spec = imported_spec(own, max_size)?;
+     let existing = {
+         // A file that already holds the card's object for this buffer names
+         // it by that object's handle; a foreign object's handle is never
+@@ -882,8 +890,10 @@ fn import_own_buffer(
+         prime.0.handle = handle.raw();
+         return Ok(0);
+     }
+-    let length = own.backing.length;
+-    let (object, _is_fresh) = GemObject::import(dev, own, spec, length)?;
++    let object = match exporter {
++        Some(object) => object,
++        None => GemObject::import(dev, own, spec, length)?,
++    };
+     let handle = object.import_handle();
+     file.handles.lock().insert(handle, object);
+     prime.0.handle = handle.raw();
+@@ -916,7 +926,7 @@ fn import_foreign_buffer(
+     // A window is described as one long row: this card has no multi-plane
+     // support, and a client lifts the geometry with ADDFB2, which now accepts
+     // any framebuffer that fits its object.
+-    if window.len_bytes == 0 || window.len_bytes > DUMB_BUFFER_MAX_SIZE {
++    if window.len_bytes == 0 || window.len_bytes > PRIME_IMPORT_MAX_SIZE {
+         export.detach(&attachment);
+         return Err(DrmError::NoMemory);
+     }
+@@ -997,9 +1007,9 @@ impl Drop for ForeignAttachment {
+ /// the exported framebuffer's; a buffer whose size is not a whole number of
+ /// rows cannot be a framebuffer and is refused instead of being described with
+ /// a rounded geometry.
+-fn imported_spec(buf: &DmaBuf) -> DrmResult<ResourceSpec> {
++fn imported_spec(buf: &DmaBuf, max_size: usize) -> DrmResult<ResourceSpec> {
+     let size = buf.backing.length;
+-    if size == 0 || size > DUMB_BUFFER_MAX_SIZE {
++    if size == 0 || size > max_size {
+         return Err(DrmError::NoMemory);
+     }
+     // The exporter's geometry, not a guess from the byte length: the
+diff --git a/io/drmdevice/ut-tests/lib.rs b/io/drmdevice/ut-tests/lib.rs
+index bf1910de2ab8a86ef95d24196e286f6f4a5f006b..74b64fa81849081ae96318ff44fdef3bfaf45d74 100644
+--- a/io/drmdevice/ut-tests/lib.rs
++++ b/io/drmdevice/ut-tests/lib.rs
+@@ -486,7 +486,8 @@ impl Backend for FakeBackend {
+     }
+ 
+     fn present(&self, id: ResourceId, rect: Rect, _host_rendered: bool) -> DrmResult<()> {
+-        self.last_present_resource.store(id.raw(), Ordering::Relaxed);
++        self.last_present_resource
++            .store(id.raw(), Ordering::Relaxed);
+         if self
+             .fail_next_present
+             .swap(false, core::sync::atomic::Ordering::Relaxed)
+@@ -745,16 +746,10 @@ impl dmabuf::DmaBuf for ForeignExport {
+     }
+ 
+     fn window(&self) -> dmabuf::MappedWindow {
+-        dmabuf::MappedWindow::new(
+-            memaddr::PhysAddr::from(self.start),
+-            self.len,
+-        )
++        dmabuf::MappedWindow::new(memaddr::PhysAddr::from(self.start), self.len)
+     }
+ 
+-    fn attach(
+-        &self,
+-        importer: dmabuf::ImporterId,
+-    ) -> kerrno::KResult<dmabuf::DmaBufAttachment> {
++    fn attach(&self, importer: dmabuf::ImporterId) -> kerrno::KResult<dmabuf::DmaBufAttachment> {
+         self.attachments
+             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+         Ok(dmabuf::DmaBufAttachment {
+@@ -900,9 +895,7 @@ fn a_prime_export_accepts_the_read_write_flag() {
+     const DRM_RDWR: u32 = 2;
+ 
+     // The word Mesa passes: close-on-exec plus read/write.
+-    assert!(crate::gem::prime_export_flags_valid(
+-        DRM_CLOEXEC | DRM_RDWR
+-    ));
++    assert!(crate::gem::prime_export_flags_valid(DRM_CLOEXEC | DRM_RDWR));
+     assert!(crate::gem::prime_export_flags_valid(DRM_CLOEXEC));
+     assert!(crate::gem::prime_export_flags_valid(DRM_RDWR));
+     assert!(crate::gem::prime_export_flags_valid(0));
+@@ -1903,6 +1896,145 @@ impl MmapMapper for RecordingMmapMapper {
+     }
+ }
+ 
++#[def_test(serial)]
++fn hidpi_dumb_buffers_map_present_and_release_the_full_frame() {
++    for (width, height, pitch, size) in [
++        (2560, 1440, 10_240, 14_745_600),
++        (3840, 2160, 15_360, 33_177_600),
++    ] {
++        let (dev, backend) = fake_device();
++        backend.set_resolution(width, height);
++        let state = dev.open_file(MinorKind::Primary).unwrap();
++        let file = mmap_test_file(state.clone());
++        let minor = dev.minor(MinorKind::Primary, 0);
++        let mut dumb = DrmModeCreateDumb {
++            width,
++            height,
++            bpp: 32,
++            ..Default::default()
++        };
++        DrmModeCreateDumb::handle(&dev, &state, 0, &mut dumb).unwrap();
++        assert_eq!(dumb.pitch, pitch);
++        assert_eq!(dumb.size, size);
++
++        let handle = DumbHandle::from_raw(dumb.handle);
++        let object = state.handle(handle).unwrap();
++        let resource = object.resource().unwrap();
++        let lifetime = Arc::downgrade(&object);
++        drop(object);
++        let mut map = DrmModeMapDumb {
++            handle: dumb.handle,
++            ..Default::default()
++        };
++        DrmModeMapDumb::handle(&dev, &state, 0, &mut map).unwrap();
++        let mut mapper = RecordingMmapMapper {
++            offset_bytes: map.offset as usize,
++            range: None,
++            requested_length: Some(size as usize),
++            keep_alive: None,
++        };
++        minor.mmap(&file, &mut mapper).unwrap();
++        assert_eq!(mapper.range.unwrap().size() as u64, size);
++
++        let mut fb = DrmModeFbCmd2 {
++            width,
++            height,
++            pixel_format: DRM_FORMAT_XRGB8888,
++            handles: [dumb.handle, 0, 0, 0],
++            pitches: [pitch, 0, 0, 0],
++            ..Default::default()
++        };
++        DrmModeFbCmd2::handle(&dev, &state, 0, &mut fb).unwrap();
++        bind(&dev, FbId::from_raw(fb.fb_id)).unwrap();
++        assert_eq!(backend.presented(), 1);
++        assert_eq!(
++            backend.last_rect.load(Ordering::Relaxed),
++            (u64::from(width) << 32) | u64::from(height)
++        );
++        assert_eq!(
++            backend.last_present_resource.load(Ordering::Relaxed),
++            resource.raw()
++        );
++        assert_eq!(backend.created.load(Ordering::Relaxed), 1);
++
++        let mut destroy = DrmModeDestroyDumb {
++            handle: dumb.handle,
++        };
++        DrmModeDestroyDumb::handle(&dev, &state, 0, &mut destroy).unwrap();
++        DrmModeRmFb::handle(&dev, &state, 0, &mut DrmModeRmFb(fb.fb_id)).unwrap();
++        assert!(state.handle(handle).is_none());
++        drop(minor);
++        drop(file);
++        drop(state);
++        drop(dev);
++        assert!(lifetime.upgrade().is_some(), "the mapping owns the backing");
++        assert_eq!(backend.destroyed(), 0);
++        drop(mapper);
++        assert!(lifetime.upgrade().is_none(), "the backing must be released");
++        assert_eq!(backend.destroyed(), 1);
++    }
++}
++
++#[def_test]
++fn dumb_size_guard_and_guest_blob_limit_remain_independent() {
++    let (dev, backend) = fake_device();
++    let file = dev.open_file(MinorKind::Primary).unwrap();
++    for (width, height, error) in [
++        (4096, 2049, DrmError::NoMemory),
++        (u32::MAX, 2160, DrmError::InvalidInput),
++    ] {
++        let mut dumb = DrmModeCreateDumb {
++            width,
++            height,
++            bpp: 32,
++            ..Default::default()
++        };
++        assert_eq!(
++            DrmModeCreateDumb::handle(&dev, &file, 0, &mut dumb),
++            Err(error)
++        );
++        assert_eq!(dumb.handle, 0);
++    }
++    assert!(matches!(
++        GemObject::create_blob_backing(&dev, 8 * 1024 * 1024 + 1),
++        Err(DrmError::InvalidInput)
++    ));
++    assert!(file.handles.lock().is_empty());
++    assert_eq!(backend.created.load(Ordering::Relaxed), 0);
++}
++
++#[def_test(serial)]
++fn hidpi_prime_reuses_a_live_local_scanout_and_rejects_cross_card_backing() {
++    use dmabuf::DmaBuf as _;
++
++    use crate::gem::{DrmPrimeFdToHandle, import_own_buffer};
++
++    let (dev, backend) = fake_device();
++    let (other, other_backend) = fake_device();
++    let file = dev.open_file(MinorKind::Render).unwrap();
++    let other_file = other.open_file(MinorKind::Render).unwrap();
++    let object = GemObject::create(&dev, 3840, 2160).unwrap();
++    let export = object.export_view().unwrap();
++    let identity = export.export_id();
++    let shared: dmabuf::SharedDmaBuf = export;
++    let mut request = DrmPrimeFdToHandle(DrmPrimeHandle::default());
++
++    import_own_buffer(&dev, &file, &mut request, &shared, identity).unwrap();
++    let imported = file.handle(DumbHandle::from_raw(request.0.handle)).unwrap();
++    assert!(Arc::ptr_eq(&imported, &object));
++    import_own_buffer(&dev, &file, &mut request, &shared, identity).unwrap();
++    assert_eq!(request.0.handle, object.handle().raw());
++    assert_eq!(file.handles.lock().len(), 1);
++    assert_eq!(backend.created.load(Ordering::Relaxed), 1);
++
++    assert_eq!(
++        import_own_buffer(&other, &other_file, &mut request, &shared, identity),
++        Err(DrmError::NoMemory)
++    );
++    assert!(other_file.handles.lock().is_empty());
++    assert_eq!(other_backend.created.load(Ordering::Relaxed), 0);
++}
++
+ #[def_test(serial)]
+ fn drm_mmap_retains_exact_backing_after_handle_and_object_destruction() {
+     let before = kalloc::global_allocator().usages().get(UsageKind::Global);
+@@ -2742,10 +2874,7 @@ fn a_dma_buf_descriptor_answers_seek_end_with_its_size() {
+     );
+     // Any other whence, or a non-zero offset, is EINVAL as in Linux.
+     assert!(file.llseek(0, 1).is_err(), "SEEK_CUR is not supported");
+-    assert!(
+-        file.llseek(1, 2).is_err(),
+-        "a non-zero offset is rejected"
+-    );
++    assert!(file.llseek(1, 2).is_err(), "a non-zero offset is rejected");
+ }
+ 
+ /// A present must transfer the framebuffer's geometry, not its object's size.
+@@ -2774,8 +2903,7 @@ fn a_windowed_present_transfers_the_framebuffer_geometry() {
+         "the transfer width must be the framebuffer's, not the object's"
+     );
+     assert_eq!(
+-        recorded as u32,
+-        geometry.height,
++        recorded as u32, geometry.height,
+         "the transfer height must be the framebuffer's, not the object's"
+     );
+     assert!(

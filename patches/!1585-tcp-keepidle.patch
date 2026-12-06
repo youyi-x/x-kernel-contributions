@@ -1,0 +1,277 @@
+diff --git a/net/knet/docs/design.md b/net/knet/docs/design.md
+index 5ceab3de86bb953733458bd210c904f629eaf0f0..a508497e30c2e1196451b87beebc532cac004994 100644
+--- a/net/knet/docs/design.md
++++ b/net/knet/docs/design.md
+@@ -1820,6 +1820,13 @@ knet manages listening sockets separately from accepted child connections. `List
+ 
+ The listener table therefore snoops initial TCP packets, cleans up aborted children, and rechecks connections in the SYN queue whenever the network makes progress. Network events and protocol deadlines drive subsequent polling. Pending connections in the SYN queue do not themselves request continuous polling, avoiding busy loops before a protocol deadline expires.
+ 
++An idle TCP socket with a closed transport and no peer can set
++`TCP_KEEPIDLE` after `SO_KEEPALIVE`. The socket-set mutex serializes the
++check and interval update with transport startup. smoltcp retains the
++interval when connect resets the timer. On other sockets that may have a
++pending keep-alive deadline, changing `TCP_KEEPIDLE` returns `EOPNOTSUPP`.
++Disabling keep-alive on those sockets can leave the existing deadline armed.
++
+ ### Unix Stream Waiters and Send Ordering
+ 
+ A bidirectional Unix stream channel stores a separate `StreamEndpoint` for each end. Each endpoint uses atomics to track local read/write shutdown state and pending connection errors, while `StreamPollSets` maintains separate readable, writable, and connection-state waiter sets. `ListenerQueue` holds listener state and pending connections, notifying the endpoint's readable waiters when a connection request arrives.
+diff --git a/net/knet/docs/security.md b/net/knet/docs/security.md
+index 24628add62b538cb4c95549c77a60b7d166d19d5..dcfe5ace602e5b0c1d971d1305a03224f079fa3c 100644
+--- a/net/knet/docs/security.md
++++ b/net/knet/docs/security.md
+@@ -840,6 +840,13 @@ Protocol timers and deferred-close processing share an atomic deadline source. I
+ The periodic sampling callback may only perform bounded deadline checks, wakeups, and IRQ-safe poller notifications. It must not acquire sleeping mutexes, allocate futures, or access the timer wheel.
+ Expired IPv4 queues are consumed in batches according to `PollBudget::timer_events`.
+ 
++TCP keep-alive stores configuration and updates the transport under the
++socket-set mutex. An armed deadline can survive disabling `SO_KEEPALIVE`.
++`TCP_KEEPIDLE` updates on sockets with a possible pending deadline require an
++idle socket with a closed transport and no peer. Checking the socket state
++with the transport state keeps accepted sockets ineligible even after their
++transport closes. A rejected update leaves both interval values intact.
++
+ ### 24. Link Configuration Ownership
+ 
+ `NetDevice` owns the interface name, MTU, administrative state, and link snapshot. `DeviceRegistry` validates collection-wide link updates and maintains the aggregate MTU under the Router mutex. Registry mutations and any resulting Interface rebuild remain in the same Router critical section.
+diff --git a/net/knet/src/socket/options.rs b/net/knet/src/socket/options.rs
+index 58c66a1d9de7da4e91b6d4b0814d1913e84b8dac..702fe22282fadc1d213dec1234540bc88749b7a3 100644
+--- a/net/knet/src/socket/options.rs
++++ b/net/knet/src/socket/options.rs
+@@ -193,8 +193,9 @@ define_options! {
+     TcpInfo(()),
+     /// Seconds an idle connection waits before the first keep-alive probe.
+     ///
+-    /// This is applied to smoltcp's single keep-alive interval. Once keep-alive
+-    /// has been enabled, updates are rejected with `EOPNOTSUPP`.
++    /// This is applied to smoltcp's single keep-alive interval. Callers can
++    /// change it before connecting, even after enabling keep-alive. An update
++    /// that may leave a live deadline unchanged returns `EOPNOTSUPP`.
+     KeepIdle(u32),
+     /// Seconds between keep-alive probes.
+     ///
+diff --git a/net/knet/src/transport/tcp.rs b/net/knet/src/transport/tcp.rs
+index 59dfc43882ff5f1639f8e52e609d89f3349b0f76..243604981a4a6cfea8ea53396f0f8708195724af 100644
+--- a/net/knet/src/transport/tcp.rs
++++ b/net/knet/src/transport/tcp.rs
+@@ -210,9 +210,8 @@ impl TcpSocket {
+     /// Enabling keep-alive on an established socket also arms smoltcp's first
+     /// probe at `Instant::ZERO`, so that probe may be sent on the next poll
+     /// instead of after `TCP_KEEPIDLE`; later probes use the recorded idle
+-    /// interval. Live `TCP_KEEPIDLE` updates are therefore rejected by
+-    /// [`Self::set_keep_idle_secs`] instead of accepting a value that would not
+-    /// take effect.
++    /// interval. [`Self::set_keep_idle_secs`] lets callers set this option
++    /// before connecting while preserving any pending deadline on a live socket.
+     fn apply_keep_alive(&self, enabled: bool) {
+         self.with_smol_socket(|socket| {
+             if enabled {
+@@ -230,26 +229,32 @@ impl TcpSocket {
+         });
+     }
+ 
+-    /// Stores `TCP_KEEPIDLE` before keep-alive is first enabled.
++    /// Stores `TCP_KEEPIDLE` before keep-alive is first enabled or the socket
++    /// starts connecting.
+     ///
+-    /// smoltcp only arms its keep-alive deadline when none is pending and
+-    /// exposes no way to recalculate an existing one. Accepting a live update
+-    /// would therefore silently keep the old interval. The rejection also
+-    /// covers a later disable, because smoltcp can keep the old deadline armed
+-    /// and a subsequent enable would otherwise reuse it. Keeping the recorded
+-    /// value unchanged is intentional: `getsockopt` then still describes the
+-    /// interval that the pending deadline was armed with, instead of reporting
+-    /// a new value that will not take effect.
++    /// smoltcp resets the timer on connect and retains the configured interval.
++    /// It cannot recalculate a pending deadline on a live socket, and disabling
++    /// keep-alive may leave that deadline armed. Reject those changes before
++    /// updating either the transport interval or the value read by `getsockopt`.
+     fn set_keep_idle_secs(&self, idle_secs: u32) -> KResult {
+         self.with_smol_socket(|socket| {
+-            if self.keep_alive_deadline_armed.load(Ordering::Relaxed)
+-                || socket.keep_alive().is_some()
++            let is_keep_alive_enabled = socket.keep_alive().is_some();
++            // A socket in a connection transition or an accepted socket may
++            // have a closed transport too. Check both states under the lock
++            // that serializes the transport update with connect.
++            if (self.keep_alive_deadline_armed.load(Ordering::Relaxed) || is_keep_alive_enabled)
++                && (self.state() != State::Idle
++                    || socket.state() != smol::State::Closed
++                    || socket.remote_endpoint().is_some())
+             {
+                 return Err(KError::OperationNotSupported);
+             }
+             self.keep_alive
+                 .idle_secs
+                 .store(idle_secs, Ordering::Relaxed);
++            if is_keep_alive_enabled {
++                socket.set_keep_alive(Some(Duration::from_secs(u64::from(idle_secs))));
++            }
+             Ok(())
+         })
+     }
+diff --git a/net/knet/ut-tests/transport/tcp/tests.rs b/net/knet/ut-tests/transport/tcp/tests.rs
+index 925a0c67d0ceab7086807b7f12994c95424be58a..813f8231391fe543971f5d71922937462ce0e698 100644
+--- a/net/knet/ut-tests/transport/tcp/tests.rs
++++ b/net/knet/ut-tests/transport/tcp/tests.rs
+@@ -413,25 +413,26 @@ fn keepalive_uses_keepidle_as_transport_interval() {
+ }
+ 
+ #[def_test]
+-fn keepalive_rejects_keepidle_change_after_enabling() {
++fn keepalive_updates_keepidle_after_enabling_before_connect() {
+     let socket = TcpSocket::new();
+     socket
+         .set_option(SetSocketOption::KeepAlive(&true))
+         .unwrap();
++    socket.set_option(SetSocketOption::KeepIdle(&45)).unwrap();
+     assert_eq!(
+-        socket.set_option(SetSocketOption::KeepIdle(&45)),
+-        Err(KError::OperationNotSupported)
++        socket.with_smol_socket(|s| s.keep_alive()),
++        Some(Duration::from_secs(45))
+     );
+ 
+     let mut idle = 0_u32;
+     socket
+         .get_option(GetSocketOption::KeepIdle(&mut idle))
+         .unwrap();
+-    assert_eq!(idle, TCP_KEEPIDLE_DEFAULT_SECS);
++    assert_eq!(idle, 45);
+ }
+ 
+ #[def_test]
+-fn keepalive_rejects_keepidle_change_after_disabling() {
++fn keepalive_preconnect_update_preserves_disabled_state_until_reenabled() {
+     let socket = TcpSocket::new();
+     socket
+         .set_option(SetSocketOption::KeepAlive(&true))
+@@ -439,15 +440,44 @@ fn keepalive_rejects_keepidle_change_after_disabling() {
+     socket
+         .set_option(SetSocketOption::KeepAlive(&false))
+         .unwrap();
++    socket.set_option(SetSocketOption::KeepIdle(&45)).unwrap();
+ 
+     let mut enabled = true;
+     socket
+         .get_option(GetSocketOption::KeepAlive(&mut enabled))
+         .unwrap();
+     assert!(!enabled);
++    assert_eq!(socket.with_smol_socket(|s| s.keep_alive()), None);
++    socket
++        .set_option(SetSocketOption::KeepAlive(&true))
++        .unwrap();
++    assert_eq!(
++        socket.with_smol_socket(|s| s.keep_alive()),
++        Some(Duration::from_secs(45))
++    );
++}
+ 
+-    // smoltcp may still hold the deadline armed by the first enable, so a
+-    // disable/re-enable cycle must not accept a new idle value.
++#[def_test]
++fn accepted_socket_keepidle_rejects_changes_after_enabling_keepalive() {
++    let address = Ipv4Address::new(127, 0, 0, 1).into();
++    // An accepted socket must remain ineligible even if its transport has closed.
++    let socket = TcpSocket::new_connected(
++        SOCKET_SET.add(new_tcp_socket()),
++        IpEndpoint::new(address, 40000),
++        IpEndpoint::new(address, 40001),
++        None,
++    );
++    socket.set_option(SetSocketOption::KeepIdle(&30)).unwrap();
++    socket
++        .set_option(SetSocketOption::KeepAlive(&true))
++        .unwrap();
++    assert_eq!(
++        socket.set_option(SetSocketOption::KeepIdle(&45)),
++        Err(KError::OperationNotSupported)
++    );
++    socket
++        .set_option(SetSocketOption::KeepAlive(&false))
++        .unwrap();
+     assert_eq!(
+         socket.set_option(SetSocketOption::KeepIdle(&45)),
+         Err(KError::OperationNotSupported)
+@@ -456,7 +486,14 @@ fn keepalive_rejects_keepidle_change_after_disabling() {
+     socket
+         .get_option(GetSocketOption::KeepIdle(&mut idle))
+         .unwrap();
+-    assert_eq!(idle, TCP_KEEPIDLE_DEFAULT_SECS);
++    assert_eq!(idle, 30);
++    socket
++        .set_option(SetSocketOption::KeepAlive(&true))
++        .unwrap();
++    assert_eq!(
++        socket.with_smol_socket(|s| s.keep_alive()),
++        Some(Duration::from_secs(30))
++    );
+ }
+ 
+ #[def_test]
+diff --git a/posix/net/ut-tests/opt.rs b/posix/net/ut-tests/opt.rs
+index 9c0352caf7c2c84eb5b4e30340c08e0bbb829338..e14dbc3daa71f709f3bc22805d95b7538b52eb39 100644
+--- a/posix/net/ut-tests/opt.rs
++++ b/posix/net/ut-tests/opt.rs
+@@ -11,9 +11,10 @@ use ktime_types::{NANOS_PER_SEC, TimeSpan};
+ use linux_raw_sys::{
+     general::timeval,
+     net::{
+-        AF_INET, AF_NETLINK, AF_UNIX, IPPROTO_IP, IPPROTO_TCP, IP_PKTINFO, IP_RECVFRAGSIZE,
+-        SO_BINDTOIFINDEX, SO_DOMAIN, SO_SNDBUF, SO_PEERCRED, SO_PROTOCOL, SO_TYPE, SOCK_DGRAM, SOCK_RAW,
+-        SOCK_STREAM, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, socklen_t,
++        AF_INET, AF_NETLINK, AF_UNIX, IP_PKTINFO, IP_RECVFRAGSIZE, IPPROTO_IP, IPPROTO_TCP,
++        SO_BINDTOIFINDEX, SO_DOMAIN, SO_KEEPALIVE, SO_PEERCRED, SO_PROTOCOL, SO_SNDBUF, SO_TYPE,
++        SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_SOCKET, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
++        socklen_t,
+     },
+ };
+ use posix_types::UserPtr;
+@@ -296,6 +297,7 @@ fn tcp_keepalive_options_round_trip_through_syscalls() {
+     const VALUE_LEN: socklen_t = size_of::<u32>() as socklen_t;
+ 
+     let fd = sys_socket(AF_INET, SOCK_STREAM, 0).unwrap() as i32;
++    let tcp_level = IPPROTO_TCP as u32;
+     let value = TestUserValue::<u32>::new().unwrap();
+     let mut optlen = TestUserValue::from_value(VALUE_LEN).unwrap();
+     let optlen_ptr = UserPtr::from(optlen.as_user_ptr());
+@@ -303,14 +305,14 @@ fn tcp_keepalive_options_round_trip_through_syscalls() {
+ 
+     let mut get = |optname: u32| {
+         optlen.write(VALUE_LEN);
+-        sys_getsockopt(fd, IPPROTO_TCP as u32, optname, optval, optlen_ptr).unwrap();
++        sys_getsockopt(fd, tcp_level, optname, optval, optlen_ptr).unwrap();
+         value.read()
+     };
+-    let set = |optname: u32, new_value: u32| {
++    let set = |level: u32, optname: u32, new_value: u32| {
+         let input = TestUserValue::<u32>::from_value(new_value).unwrap();
+         sys_setsockopt(
+             fd,
+-            IPPROTO_TCP as u32,
++            level,
+             optname,
+             UserPtr::from(input.as_user_ptr().cast::<u8>()).as_const(),
+             VALUE_LEN,
+@@ -321,15 +323,16 @@ fn tcp_keepalive_options_round_trip_through_syscalls() {
+     assert_eq!(get(TCP_KEEPINTVL), 75);
+     assert_eq!(get(TCP_KEEPCNT), 9);
+ 
+-    assert_eq!(set(TCP_KEEPIDLE, 30), Ok(0));
+-    assert_eq!(set(TCP_KEEPINTVL, 5), Ok(0));
+-    assert_eq!(set(TCP_KEEPCNT, 2), Ok(0));
+-    assert_eq!(get(TCP_KEEPIDLE), 30);
++    assert_eq!(set(SOL_SOCKET, SO_KEEPALIVE, 1), Ok(0));
++    assert_eq!(set(tcp_level, TCP_KEEPIDLE, 45), Ok(0));
++    assert_eq!(set(tcp_level, TCP_KEEPINTVL, 5), Ok(0));
++    assert_eq!(set(tcp_level, TCP_KEEPCNT, 2), Ok(0));
++    assert_eq!(get(TCP_KEEPIDLE), 45);
+     assert_eq!(get(TCP_KEEPINTVL), 5);
+     assert_eq!(get(TCP_KEEPCNT), 2);
+ 
+     // An invalid value fails with EINVAL and does not clobber the old one.
+-    assert_eq!(set(TCP_KEEPINTVL, 0), Err(KError::InvalidInput));
++    assert_eq!(set(tcp_level, TCP_KEEPINTVL, 0), Err(KError::InvalidInput));
+     assert_eq!(get(TCP_KEEPINTVL), 5);
+ 
+     close_socket(fd);

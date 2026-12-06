@@ -1,0 +1,183 @@
+diff --git a/fs/filesystems/kext4/docs/design.md b/fs/filesystems/kext4/docs/design.md
+index 2d73461499134ec22f786721c1036733a0066845..ee674ebaadc014a65e3fb9798a18745e6213d250 100644
+--- a/fs/filesystems/kext4/docs/design.md
++++ b/fs/filesystems/kext4/docs/design.md
+@@ -494,6 +494,10 @@ transaction; `s_head` is clean/unmount information and is not treated as the run
+ The next append position is determined by the most recent persisted commit together with the in-memory mount state. FIFO checkpoint advances only the tail,
+ and only when the last transaction completes does it zero start, write the clean head, and clear the ext4 `needs_recovery` flag.
+ The ring-space computation always keeps one empty block, to avoid the head catching up to the tail and overwriting a descriptor that can still be replayed.
++Journal commit writes may be grouped into batches bounded by the transaction
++size and the 128 KiB write limit. If allocating the batch buffer fails, the
++writer submits one journal block at a time with the same wrap and flush rules.
++
+ The first commit of a clean journal first persists and flushes a non-zero `s_start`, and only then writes the descriptor/data/commit;
+ therefore, if power is lost between activation and the commit block, recovery identifies the journal as active and ignores the incomplete transaction,
+ rather than wrongly skipping the scan as if the journal were empty.
+diff --git a/fs/filesystems/kext4/docs/security.md b/fs/filesystems/kext4/docs/security.md
+index 8c40144d5d5a6935f16b2a228924780cb788b8fc..5cf20965e31b8f4fc3fb706881cda09572abec4b 100644
+--- a/fs/filesystems/kext4/docs/security.md
++++ b/fs/filesystems/kext4/docs/security.md
+@@ -125,6 +125,9 @@ The relevant boundaries include:
+ - the atime, mtime and ctime passed in by KVFS, and the representable range determined by the on-disk inode size/extra timestamp fields;
+ - device write/flush failures during transaction commit, journal replay or checkpoint.
+ 
++Allocation failure for the optional journal write batch selects single-block writes.
++The fallback still reports device errors and preserves commit ordering.
++
+ As checked, this crate uses `#![forbid(unsafe_code)]`, does not access MMIO/PIO directly, does not manage DMA
+ ownership, and does not use FFI, inline assembly or architecture-specific raw interfaces.
+ 
+diff --git a/fs/filesystems/kext4/src/jbd2/commit.rs b/fs/filesystems/kext4/src/jbd2/commit.rs
+index ebe720263cc2602e1f4ed1c5a43120cf98db3e4c..2b5cfeaee3f640069aafbb74ad8e0b96f1bb6258 100644
+--- a/fs/filesystems/kext4/src/jbd2/commit.rs
++++ b/fs/filesystems/kext4/src/jbd2/commit.rs
+@@ -6,6 +6,8 @@
+ 
+ use alloc::{sync::Arc, vec, vec::Vec};
+ 
++use kalloc_types::{AllocFlags, KBox};
++
+ use crate::{
+     Ext4Error, Ext4Result, FilesystemBlock,
+     disk::checksum,
+@@ -102,8 +104,8 @@ struct JournalWriteBatch<'a, W: JournalBlockWriter> {
+     start: Option<JournalBlock>,
+     next: JournalBlock,
+     block_size: usize,
+-    max_blocks: usize,
+-    bytes: Vec<u8>,
++    buffer: Option<KBox<[u8]>>,
++    buffered_bytes: usize,
+ }
+ 
+ impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
+@@ -111,22 +113,32 @@ impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
+         superblock: &'a JournalSuperblock,
+         writer: &'a W,
+         start: JournalBlock,
++        journal_blocks: usize,
+     ) -> Ext4Result<Self> {
+         validate_start(superblock, start)?;
+         let block_size =
+             usize::try_from(superblock.block_size()).map_err(|_| Ext4Error::Overflow)?;
+-        let max_blocks = (MAX_JOURNAL_WRITE_BYTES / block_size).max(1);
++        let max_blocks = (MAX_JOURNAL_WRITE_BYTES / block_size)
++            .max(1)
++            .min(journal_blocks);
+         let capacity = max_blocks
+             .checked_mul(block_size)
+             .ok_or(Ext4Error::Overflow)?;
++        // Batching is optional. A commit must still proceed if the allocation
++        // for a contiguous write fails.
++        let buffer = if max_blocks > 1 {
++            KBox::new_slice_with_flags(0, capacity, AllocFlags::NOWAIT).ok()
++        } else {
++            None
++        };
+         Ok(Self {
+             superblock,
+             writer,
+             start: None,
+             next: start,
+             block_size,
+-            max_blocks,
+-            bytes: Vec::with_capacity(capacity),
++            buffer,
++            buffered_bytes: 0,
+         })
+     }
+ 
+@@ -137,17 +149,24 @@ impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
+                 actual: input.len(),
+             });
+         }
+-        if self.bytes.is_empty() {
+-            self.start = Some(self.next);
++        let current = self.next;
++        let Some(buffer) = &mut self.buffer else {
++            self.writer.write_journal_block(current, input)?;
++            self.next = next_log_block(self.superblock, current);
++            return Ok(());
++        };
++        if self.buffered_bytes == 0 {
++            self.start = Some(current);
+         }
+ 
+-        let current = self.next;
+-        self.bytes.extend_from_slice(input);
++        let end = self.buffered_bytes + self.block_size;
++        buffer[self.buffered_bytes..end].copy_from_slice(input);
++        self.buffered_bytes = end;
+         self.next = next_log_block(self.superblock, current);
+ 
+-        let block_count = self.bytes.len() / self.block_size;
++        let buffer_full = end == buffer.len();
+         let did_wrap = current.get().checked_add(1) == Some(self.superblock.max_blocks());
+-        if block_count == self.max_blocks || did_wrap {
++        if buffer_full || did_wrap {
+             self.flush()?;
+         }
+         Ok(())
+@@ -159,14 +178,14 @@ impl<'a, W: JournalBlockWriter> JournalWriteBatch<'a, W> {
+     }
+ 
+     fn flush(&mut self) -> Ext4Result<()> {
+-        let Some(start) = self.start else {
++        let (Some(start), Some(buffer)) = (self.start, &self.buffer) else {
+             return Ok(());
+         };
+-        let block_count =
+-            u32::try_from(self.bytes.len() / self.block_size).map_err(|_| Ext4Error::Overflow)?;
++        let block_count = u32::try_from(self.buffered_bytes / self.block_size)
++            .map_err(|_| Ext4Error::Overflow)?;
+         self.writer
+-            .write_journal_blocks(start, block_count, &self.bytes)?;
+-        self.bytes.clear();
++            .write_journal_blocks(start, block_count, &buffer[..self.buffered_bytes])?;
++        self.buffered_bytes = 0;
+         self.start = None;
+         Ok(())
+     }
+@@ -452,7 +471,7 @@ pub(crate) fn write_journal_commit(
+     let revoke_capacity = revoke_block_capacity(superblock, block_size)?;
+     let revoked_blocks = commit.revoked_blocks()?;
+     let checksum_seed = checksum::crc32c(u32::MAX, &superblock.uuid());
+-    let mut batch = JournalWriteBatch::new(superblock, writer, start)?;
++    let mut batch = JournalWriteBatch::new(superblock, writer, start, total_journal_blocks)?;
+     let mut offset = 0usize;
+     while offset < blocks.len() {
+         let remaining = blocks.len() - offset;
+diff --git a/fs/filesystems/kext4/ut-tests/jbd2/commit/tests.rs b/fs/filesystems/kext4/ut-tests/jbd2/commit/tests.rs
+index e787deca1c9da5c6f5f02f3f72fea005e03ac1fa..1b5f6c196bbabc4ca32001e63006e61e693a4a3d 100644
+--- a/fs/filesystems/kext4/ut-tests/jbd2/commit/tests.rs
++++ b/fs/filesystems/kext4/ut-tests/jbd2/commit/tests.rs
+@@ -252,6 +252,29 @@ fn bounds_journal_write_batches() {
+     );
+ }
+ 
++#[def_test]
++fn unbuffered_journal_writes_wrap_and_propagate_device_errors() {
++    let superblock = journal_superblock(1, 0, SEQUENCE);
++    let journal = TestJournal::new();
++    let last = JournalBlock::new(JOURNAL_BLOCKS - 1);
++    let first = superblock.first_log_block();
++    let data = [0x5a; BLOCK_SIZE];
++    let mut batch = JournalWriteBatch::new(&superblock, &journal, last, 2).unwrap();
++    // Exercise the fallback without exhausting the global allocator.
++    batch.buffer = None;
++
++    batch.push(&data).unwrap();
++    journal.fail_write_at(1);
++    assert_eq!(batch.push(&data), Err(Ext4Error::Device(DriverError::Io)));
++    assert_eq!(batch.next, first);
++
++    *journal.fail_write_at.borrow_mut() = None;
++    batch.push(&data).unwrap();
++    assert_eq!(batch.finish().unwrap(), JournalBlock::new(first.get() + 1));
++    assert_eq!(&*journal.write_order.borrow(), &[last, first]);
++    assert_eq!(journal.blocks.borrow().get(&first.get()).unwrap(), &data);
++}
++
+ #[def_test]
+ fn writes_v3_checksummed_transaction_that_replay_can_apply() {
+     let superblock = journal_superblock(1, FEATURE_INCOMPAT_CSUM_V3, SEQUENCE);
