@@ -1,0 +1,715 @@
+diff --git a/core/ksyscall/src/task/execve.rs b/core/ksyscall/src/task/execve.rs
+index 74a77c1f7137403ba67e7abe24a1e780011c0ea4..7a87bebf94c7ac91ae95202ebeb96fe642669211 100644
+--- a/core/ksyscall/src/task/execve.rs
++++ b/core/ksyscall/src/task/execve.rs
+@@ -289,7 +289,7 @@ fn exec_resolved(
+ fn finalize_exec_stack(
+     prepared: &mut PreparedExecImage,
+     thread: &kprocess::CurrentThread,
+-    exec_fs: &kprocess::ExecFsGuard,
++    exec_fs: &kprocess::ExecFsGuard<'_>,
+ ) -> KResult<(kcred::Cred, bool)> {
+     let context = ExecContext {
+         ids_allowed: !thread.no_new_privileges(),
+@@ -507,6 +507,7 @@ fn exec_request(
+     // dumpable state is published before the new credential so a concurrent
+     // attach check cannot observe the new identity with a stale value.
+     thread.commit_exec_creds(exec_cred, secure_exec);
++    drop(exec_fs);
+     #[cfg(feature = "tee")]
+     thread.reset_tee_session_after_exec();
+ 
+diff --git a/fs/filesystems/procfs/docs/design.md b/fs/filesystems/procfs/docs/design.md
+index fab5ec267cc15be09c3f24a680d019aa11fa2d0b..c926a1e00ba926d5d4921063723fe1425f571d77 100644
+--- a/fs/filesystems/procfs/docs/design.md
++++ b/fs/filesystems/procfs/docs/design.md
+@@ -510,6 +510,21 @@ children incrementally; FD links resolve the numbered descriptor anew using a
+ resource snapshot. Dynamic task directories disable dentry caching. These
+ mechanisms do not make all procfs reads transactional.
+ 
++## Resident-memory rollup
++
++`/proc/<pid>/smaps_rollup` and `/proc/<pid>/task/<tid>/smaps_rollup` expose a
++`[rollup]` header and `Rss`/`Pss` for ordinary user RAM with mapping accounting.
++An open captures the live address space under the filesystem-credential
++ptrace read check. It retries through a new open if exec is changing
++the image and its credentials. The sparse walk holds the MM mutex, then the procfs
++formatter writes one read-only snapshot. Short reads and seeks use that
++snapshot, and a new open samples again. The open file does not keep the MM
++alive. Counts in other address spaces may change during sampling.
++
++The report excludes raw memory outside mapping accounting. Dirty and
++backing-type subtotals require tracking that is outside this interface's
++current scope.
++
+ ## Decisions and Limitations
+ 
+ Keeping the active MM user and matching heap inside one capability prevents
+@@ -522,8 +537,8 @@ open-file or post-exit lifetime semantics.
+ Maps retains an O(VMA-count) copied list and clones path strings while holding
+ the MM mutex. Addresses use a minimum width of 12 hex digits and device numbers
+ are rendered as `00:00`. Status is a subset rather than Linux's full field set.
+-MM has no resident-page accounting, so `VmRSS` is omitted and `stat.rss` is a
+-positional `0` placeholder, not a measurement. `Mems_allowed*` are fixed
++Reading `status` and `stat` does not initiate a resident-page walk. Status
++omits `VmRSS` and `stat.rss` remains a positional `0` placeholder. `Mems_allowed*` are fixed
+ single-node values, not a rendering of Linux's `MAX_NUMNODES`-wide mask. Status
+ samples each subsystem in sequence and does not promise a global atomic
+ snapshot. Namespace inode numbers come from each owning subsystem's allocator
+diff --git a/fs/filesystems/procfs/docs/security.md b/fs/filesystems/procfs/docs/security.md
+index 1213a13baff743dc67ca58ec2d20be3bb8e31427..d5e4acf2368643de85d052cb3c9412e29582df60 100644
+--- a/fs/filesystems/procfs/docs/security.md
++++ b/fs/filesystems/procfs/docs/security.md
+@@ -326,12 +326,18 @@ The retained maps capability preserves MM/heap identity, not a frozen image or
+ a transaction spanning procfs reads. Same-image changes remain observable on
+ recollection. Retention can outlive task exit and delay last-user MM cleanup;
+ Linux-exact lifetime compatibility is not promised. Exec replacement,
+-hardware-root switching and shared-brk policy are outside procfs. MM has no
+-resident-page accounting, so `status` omits `VmRSS` and `stat.rss` is a fixed
+-positional placeholder rather than a disclosure of resident pages. Placeholder
++hardware-root switching and shared-brk policy are outside procfs. Status
++omits `VmRSS` and `stat.rss` is a fixed positional placeholder. Placeholder
+ statistics, single-node `Mems_allowed*`, and namespace identities are described
+ in `design.md`.
+ 
++The `smaps_rollup` snapshot is also sensitive because its header and totals
++describe another address space. The open path authorizes through
++`PTRACE_MODE_READ_FSCREDS` before generating data from the captured MM.
++A process-local gate serializes capture against the exec image and credential
++transition. It returns `WouldBlock` during the transition and is released
++before walking the MM. Later reads use the frozen record without task access.
++
+ ## Audit Checklist
+ 
+ - Keep MM-user and heap-handle capture inside one binding critical section;
+diff --git a/fs/filesystems/procfs/src/task_nodes/root.rs b/fs/filesystems/procfs/src/task_nodes/root.rs
+index a614bce2fda37358c8f3317a3227c2894aa64ad3..6091e9be5e0b3782a1764aa7e805c79585a321f1 100644
+--- a/fs/filesystems/procfs/src/task_nodes/root.rs
++++ b/fs/filesystems/procfs/src/task_nodes/root.rs
+@@ -622,6 +622,29 @@ impl SeqIterator for MapsIter {
+     }
+ }
+ 
++fn render_smaps_rollup(rollup: &memspace::MemoryRollup) -> VfsResult<String> {
++    let (start, end) = rollup.virtual_range.map_or((0, 0), |range| {
++        (range.start.as_usize(), range.end.as_usize())
++    });
++    let mut text = render_maps_line(&MapsEntry {
++        start,
++        end,
++        flags: MappingFlags::empty(),
++        offset: 0,
++        inode: 0,
++        path: None,
++        name: Some("[rollup]"),
++    });
++    write!(
++        text,
++        "Rss:            {:>8} kB\nPss:            {:>8} kB\n",
++        rollup.resident_bytes / 1024,
++        rollup.proportional_bytes / 1024,
++    )
++    .map_err(|_| VfsError::Io)?;
++    Ok(text)
++}
++
+ struct ProcFdLink {
+     node: SimpleFsNode,
+     task: WeakKtaskRef,
+@@ -1556,6 +1579,7 @@ impl SimpleDirOps for ThreadDir {
+                 "oom_score_adj",
+                 "task",
+                 "maps",
++                "smaps_rollup",
+                 "mounts",
+                 "mountinfo",
+                 "mountstats",
+@@ -1672,6 +1696,30 @@ impl SimpleDirOps for ThreadDir {
+                     }
+                 }),
+             ),
++            "smaps_rollup" => {
++                let (uid, gid) = procfs_inode_owner(&task_weak);
++                lookup.file(
++                    name,
++                    SimpleFile::new_snapshot_with_owner(
++                        fs,
++                        NodePermission::from_bits_truncate(0o444),
++                        uid,
++                        gid,
++                        move || {
++                            let task = upgrade_task(&task_weak)?;
++                            let caller_task = current();
++                            let caller = caller_task
++                                .try_as_thread()
++                                .ok_or(VfsError::PermissionDenied)?;
++                            let aspace = task
++                                .as_thread()
++                                .try_capture_address_space_for_inspection(caller)?;
++                            let rollup = aspace.lock().memory_rollup();
++                            render_smaps_rollup(&rollup).map(String::into_bytes)
++                        },
++                    ),
++                )
++            }
+             "mounts" => lookup.file(
+                 name,
+                 SeqFileInode::new_regular(fs.clone(), {
+diff --git a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+index caffa60180c60356466b90ede996c2d082929416..f25f4363fd2edcc129bb6873bfc5e21ff843acc8 100644
+--- a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
++++ b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+@@ -837,3 +837,130 @@ fn test_task_status_distinguishes_capability_sets() {
+         );
+     }
+ }
++
++#[def_test]
++fn test_smaps_rollup_formats_only_supported_counters() {
++    use memaddr::{VirtAddr, VirtAddrRange};
++
++    let rollup = memspace::MemoryRollup {
++        virtual_range: Some(VirtAddrRange::new(
++            VirtAddr::from_usize(0x1000),
++            VirtAddr::from_usize(0x7000),
++        )),
++        resident_bytes: 3072,
++        proportional_bytes: 1536,
++    };
++    let text = super::render_smaps_rollup(&rollup).unwrap();
++    let mut lines = text.lines();
++    let header = lines.next().unwrap();
++    assert!(header.starts_with("000000001000-000000007000 ---p 00000000 00:00 0 "));
++    assert!(header.ends_with("[rollup]"));
++    assert_eq!(
++        lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
++        ["Rss:", "3", "kB"]
++    );
++    assert_eq!(
++        lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
++        ["Pss:", "1", "kB"]
++    );
++    assert!(lines.next().is_none());
++}
++
++#[def_test(user, serial)]
++fn test_smaps_rollup_vfs_checks_caller_credentials_and_dumpability() {
++    let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(71, 81));
++    let target = status_credential_target(kcred::Cred::new(72, 82), false).unwrap();
++    let thread = target.task().as_thread();
++    let process = thread.process();
++    process.set_dumpable(kprocess::DUMPABLE_USER).unwrap();
++    let root = status_test_root();
++    let path = alloc::format!("/{}/smaps_rollup", process.pid());
++    assert!(matches!(
++        open_status(&root, path.clone()),
++        Err(kvfs::VfsError::PermissionDenied)
++    ));
++
++    let _matching = ScopedStatusReaderCred::install(kcred::Cred::new(72, 82));
++    let file = open_status(&root, path.clone()).unwrap();
++    assert!(read_status(&file).unwrap().contains("[rollup]\n"));
++
++    process.set_dumpable(kprocess::DUMPABLE_DISABLED).unwrap();
++    assert!(matches!(
++        open_status(&root, path),
++        Err(kvfs::VfsError::PermissionDenied)
++    ));
++}
++
++#[def_test(user, serial)]
++fn test_smaps_rollup_vfs_partial_reads_keep_the_authorized_open_snapshot() {
++    use memaddr::{PAGE_SIZE_4K, VirtAddrRange};
++
++    let task = ktask::current();
++    let process = task.as_thread().process();
++    let aspace = process.address_space().unwrap();
++    let root = status_test_root();
++    let path = alloc::format!(
++        "/{}/task/{}/smaps_rollup",
++        process.pid(),
++        task.as_thread().tid()
++    );
++    let before = aspace.lock().memory_rollup();
++    let expected = super::render_smaps_rollup(&before).unwrap();
++    let file = open_status(&root, path.clone()).unwrap();
++    let mut prefix = [0; 31];
++    assert_eq!(file.read(&mut prefix).unwrap(), prefix.len());
++
++    let start = {
++        let mut mm = aspace.lock();
++        let window = VirtAddrRange::new(mm.base(), mm.end());
++        let start = mm
++            .find_free_area(window.start, PAGE_SIZE_4K, window, PAGE_SIZE_4K)
++            .unwrap();
++        let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
++        mm.map(
++            start,
++            PAGE_SIZE_4K,
++            flags,
++            false,
++            memspace::VmRuntimeRef::new_anon_private(start, khal::paging::PageSize::Size4K),
++        )
++        .unwrap();
++        assert!(
++            mm.handle_page_fault(start, khal::trap::PageFaultFlags::WRITE)
++                .is_resolved()
++        );
++        start
++    };
++    let after = aspace.lock().memory_rollup();
++    let new_file = open_status(&root, path).unwrap();
++    let fresh = read_status(&new_file).unwrap();
++    let old_tail = read_status(&file).unwrap();
++    aspace.lock().unmap(start, PAGE_SIZE_4K).unwrap();
++    assert_eq!(
++        after.resident_bytes,
++        before.resident_bytes + PAGE_SIZE_4K as u64
++    );
++    assert_eq!(fresh, super::render_smaps_rollup(&after).unwrap());
++    assert_eq!(prefix.as_slice(), &expected.as_bytes()[..prefix.len()]);
++    assert_eq!(old_tail.as_bytes(), &expected.as_bytes()[prefix.len()..]);
++}
++
++#[def_test(user, serial)]
++fn test_smaps_rollup_open_defers_during_shared_fs_exec() {
++    let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(71, 81));
++    let target = status_credential_target(kcred::Cred::new(71, 81), false).unwrap();
++    let process = target.task().as_thread().process();
++    process.set_dumpable(kprocess::DUMPABLE_USER).unwrap();
++    let root = status_test_root();
++    let path = alloc::format!("/{}/smaps_rollup", process.pid());
++
++    let exec = process.begin_exec().unwrap();
++    assert!(exec.is_shared_with_other_process());
++    assert!(matches!(
++        open_status(&root, path.clone()),
++        Err(kvfs::VfsError::WouldBlock)
++    ));
++    drop(exec);
++
++    assert!(open_status(&root, path).is_ok());
++}
+diff --git a/mm/memspace/docs/design.md b/mm/memspace/docs/design.md
+index ad7f2608704d8ad66f306299fb8f26d4bd242384..04fb12f47d5652ccf7eb74bffd3c79325397329e 100644
+--- a/mm/memspace/docs/design.md
++++ b/mm/memspace/docs/design.md
+@@ -665,3 +665,14 @@ spans backend admission, PTE changes, synchronous `finish`, and VMA publication.
+ Backend errors may leave an updated prefix; VMA flags change only after the
+ backend succeeds. File runtimes release content tokens only for cleared leaves,
+ including when a later leaf fails.
++
++## Resident-memory rollup
++
++`MmSpace::memory_rollup` combines the span of installed VMAs with an
++owned-leaf walk of present, accounted user RAM. It never faults a page in.
++The caller holds the MM mutex while walking. Each resident base frame
++contributes its size to RSS and a share divided by its current user
++mapping count to PSS. Huge leaves contribute each counted base frame;
++the PSS accumulator preserves fractions until the final conversion.
++Concurrent mapping changes in other address spaces can change the
++denominator during the walk.
+diff --git a/mm/memspace/src/lib.rs b/mm/memspace/src/lib.rs
+index abf71f761a36c25945bcbf15a01b7e24dc12e9d3..b916ace272e9bc56d568ae2022e59c578d083b26 100644
+--- a/mm/memspace/src/lib.rs
++++ b/mm/memspace/src/lib.rs
+@@ -25,6 +25,7 @@ mod dma_mapping;
+ mod fault;
+ mod iomap;
+ mod lifetime;
++mod rollup;
+ mod vma;
+ 
+ use core::sync::atomic::{AtomicBool, Ordering};
+@@ -53,6 +54,7 @@ pub use self::{
+         register_device_region, register_fixed_device_region,
+     },
+     lifetime::MmObserver,
++    rollup::MemoryRollup,
+     vma::{
+         FileMappingInfo, ForkCloneTarget, MsyncPolicy, MsyncWriteback, VmArea, VmAreaSet,
+         VmBackingInfo, VmBackingKind, VmInheritance, VmMayPerm, VmPerm, VmRuntimeOps, VmRuntimeRef,
+diff --git a/mm/memspace/src/rollup.rs b/mm/memspace/src/rollup.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0c07e27aa28bfed3fb3a2a7e4ab21aab562e7de
+--- /dev/null
++++ b/mm/memspace/src/rollup.rs
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
++// See LICENSES for license details.
++
++//! Resident and proportional accounting for the currently installed user mappings.
++
++use memaddr::{PAGE_SIZE_4K, VirtAddrRange};
++
++use crate::MmSpace;
++
++// Accumulate with the same fractional precision as Linux before rounding once.
++const PSS_FRACTION_BITS: u32 = 12;
++
++/// Aggregate memory statistics of one address space.
++#[derive(Debug)]
++pub struct MemoryRollup {
++    /// Span from the first to the last VMA, including gaps.
++    pub virtual_range: Option<VirtAddrRange>,
++    /// Resident bytes backed by counted user RAM.
++    pub resident_bytes: u64,
++    /// Resident bytes divided among all user mappings of the backing pages.
++    pub proportional_bytes: u64,
++}
++
++impl MmSpace {
++    /// Samples the installed user RAM mappings without faulting pages in.
++    ///
++    /// The caller's MM guard stabilizes this address space. Other address
++    /// spaces may change their shares of the sampled frames during the walk.
++    pub fn memory_rollup(&self) -> MemoryRollup {
++        let mut areas = self.vmas();
++        let virtual_range = areas
++            .next()
++            .map(|first| VirtAddrRange::new(first.start(), areas.last().unwrap_or(first).end()));
++        let mut resident_bytes = 0;
++        let mut proportional_scaled_bytes = 0;
++        self.page_table()
++            .for_each_tracked_user_mapping(|base, size| {
++                for offset in (0..size).step_by(PAGE_SIZE_4K) {
++                    let Some(count) = kalloc::user_mapping_count(base + offset).filter(|&n| n > 0)
++                    else {
++                        continue;
++                    };
++                    resident_bytes += PAGE_SIZE_4K as u64;
++                    proportional_scaled_bytes +=
++                        ((PAGE_SIZE_4K as u64) << PSS_FRACTION_BITS) / count as u64;
++                }
++            });
++
++        MemoryRollup {
++            virtual_range,
++            resident_bytes,
++            proportional_bytes: proportional_scaled_bytes >> PSS_FRACTION_BITS,
++        }
++    }
++}
++
++unittest::path_mod_test!(tests, "../ut-tests/rollup.rs");
+diff --git a/mm/memspace/ut-tests/rollup.rs b/mm/memspace/ut-tests/rollup.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d632e503f7622cad94fb7a7182d938d877c33aca
+--- /dev/null
++++ b/mm/memspace/ut-tests/rollup.rs
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
++// See LICENSES for license details.
++
++use khal::{
++    paging::{MappingFlags, PageSize},
++    trap::PageFaultFlags,
++};
++use memaddr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
++use unittest::{assert, assert_eq, def_test};
++
++use crate::{MmSpace, VmRuntimeRef};
++
++#[def_test]
++fn memory_rollup_splits_resident_bytes_and_skips_sparse_pages() {
++    let start = VirtAddr::from_usize(0x60_0000);
++    let len = PAGE_SIZE_4K * 12;
++    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
++    let mut parent = MmSpace::new_empty_user(start, len).unwrap();
++    let resident_len = PAGE_SIZE_4K * 4;
++    parent
++        .map(
++            start,
++            resident_len,
++            flags,
++            false,
++            VmRuntimeRef::new_anon_private(start, PageSize::Size4K),
++        )
++        .unwrap();
++    let end = start + len;
++    let untouched = end - PAGE_SIZE_4K;
++    parent
++        .map(
++            untouched,
++            PAGE_SIZE_4K,
++            flags,
++            false,
++            VmRuntimeRef::new_anon_private(untouched, PageSize::Size4K),
++        )
++        .unwrap();
++    let empty = parent.memory_rollup();
++    assert_eq!(empty.virtual_range, Some(VirtAddrRange::new(start, end)));
++    assert_eq!(empty.resident_bytes, 0);
++    assert_eq!(empty.proportional_bytes, 0);
++
++    for offset in (0..resident_len).step_by(PAGE_SIZE_4K) {
++        assert!(
++            parent
++                .handle_page_fault(start + offset, PageFaultFlags::WRITE)
++                .is_resolved()
++        );
++    }
++    let resident_bytes = resident_len as u64;
++    assert_eq!(parent.memory_rollup().proportional_bytes, resident_bytes);
++
++    let first_child = parent.try_clone().unwrap();
++    assert_eq!(
++        parent.memory_rollup().proportional_bytes,
++        resident_bytes / 2
++    );
++
++    let second_child = parent.try_clone().unwrap();
++    let parent_rollup = parent.memory_rollup();
++    assert_eq!(parent_rollup.resident_bytes, resident_bytes);
++    assert_eq!(parent_rollup.proportional_bytes, resident_bytes / 3);
++    assert_eq!(
++        first_child.lock().memory_rollup().proportional_bytes,
++        resident_bytes / 3
++    );
++
++    drop(second_child);
++    drop(first_child);
++    assert_eq!(parent.memory_rollup().proportional_bytes, resident_bytes);
++    assert!(parent.page_table().query(untouched).is_err());
++}
+diff --git a/mm/page_table/src/table64.rs b/mm/page_table/src/table64.rs
+index 1440c912e7c85a869581940c6e4997c2a7b03bfb..23fe63d2842a741b86f9ffbf7e40d5d51df2620b 100644
+--- a/mm/page_table/src/table64.rs
++++ b/mm/page_table/src/table64.rs
+@@ -282,6 +282,18 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
+         Ok(PteSnapshot::from_entry(entry, size))
+     }
+ 
++    /// Visits present user RAM leaves eligible for user mapping accounting.
++    ///
++    /// The callback receives each leaf's physical base and size in bytes.
++    /// Sparse subtrees are skipped, and borrowed kernel roots are not visited.
++    /// Physical ranges can include base frames outside the accounting table;
++    /// a consumer still needs to query the count for each base frame.
++    pub fn for_each_tracked_user_mapping(&self, mut visit: impl FnMut(PhysAddr, usize)) {
++        if !self.is_kernel {
++            self.visit_tracked_user_mappings(self.table_of(self.root_paddr), 0, &mut visit);
++        }
++    }
++
+     /// Creates a mutable mapping view that tracks TLB flushes.
+     ///
+     /// The returned [`PageTableMut`] borrows `&mut self`, ensuring exclusive
+@@ -370,6 +382,30 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
+         }
+     }
+ 
++    fn visit_tracked_user_mappings(
++        &self,
++        table: &[PTE],
++        level: usize,
++        visit: &mut impl FnMut(PhysAddr, usize),
++    ) {
++        let size_bytes = 1usize << (12 + 9 * (M::LEVELS - 1 - level));
++        for (index, entry) in table.iter().enumerate() {
++            #[cfg(feature = "copy-from")]
++            if level == 0 && self.borrowed_entries.get(index) {
++                continue;
++            }
++            #[cfg(not(feature = "copy-from"))]
++            let _ = index;
++            if level == M::LEVELS - 1 || entry.is_huge() {
++                if let Some(base) = self.tracked_user_mapping(entry) {
++                    visit(base, size_bytes);
++                }
++            } else if let Ok(child) = self.next_table(entry) {
++                self.visit_tracked_user_mappings(child, level + 1, visit);
++            }
++        }
++    }
++
+     fn dealloc_entry(&self, entry: &PTE, level: usize) {
+         if entry.is_unused() {
+             return;
+diff --git a/mm/page_table/ut-tests/table64.rs b/mm/page_table/ut-tests/table64.rs
+index 0babaf10aa7506bdb64b8d06979660add3eb7eb6..e3e872e0053f515b4aa44d9aed4d87726d047502 100644
+--- a/mm/page_table/ut-tests/table64.rs
++++ b/mm/page_table/ut-tests/table64.rs
+@@ -1371,6 +1371,38 @@ fn protect_policy_visits_present_leaves_once_and_preserves_holes_and_huge_bounds
+     assert_eq!(edit.query(vaddr(0x4000)), Err(crate::PtError::NotMapped));
+ }
+ 
++#[def_test]
++fn tracked_user_walk_skips_holes_and_visits_a_huge_leaf_once() {
++    let mut table = TestPageTable::try_new().unwrap();
++    let mut edit = table.modify();
++    let user = PagingFlags::USER | PagingFlags::READ;
++    for (va, pa, size, flags) in [
++        (0x4000, 0x20_0000, PageSize::Size4K, user),
++        (
++            0x6000,
++            0x30_0000,
++            PageSize::Size4K,
++            user | PagingFlags::DEVICE,
++        ),
++        (0x8000, 0x35_0000, PageSize::Size4K, PagingFlags::READ),
++        (0x20_0000, 0x40_0000, PageSize::Size2M, user),
++    ] {
++        edit.map_raw(vaddr(va), paddr(pa), size, flags).unwrap();
++    }
++    edit.finish();
++    drop(edit);
++
++    let mut leaves = alloc::vec::Vec::new();
++    table.for_each_tracked_user_mapping(|base, size| leaves.push((base, size)));
++    assert_eq!(
++        leaves,
++        [
++            (paddr(0x20_0000), PAGE_SIZE_4K),
++            (paddr(0x40_0000), PageSize::Size2M as usize)
++        ]
++    );
++}
++
+ #[def_test]
+ fn owned_teardown_clears_base_and_huge_leaves_in_one_walk() {
+     let mut table = TestPageTable::try_new().unwrap();
+diff --git a/process/kprocess/docs/design.md b/process/kprocess/docs/design.md
+index df69963f76136db02f2121cf00ca53d5e0b60874..7dbae3756fd6487d56216dece583935176b38b88 100644
+--- a/process/kprocess/docs/design.md
++++ b/process/kprocess/docs/design.md
+@@ -278,6 +278,11 @@ retains init identity; orphan reparenting reserves an init relation slot.
+   `CurrentThread` credential preparation/commit replaces only the calling
+   thread's pointers; `ptrace::check_read_real_creds_access` checks cross-task
+   real-credential reads, including permitted-set containment.
++- `Thread::try_capture_address_space_for_inspection` pins the authorized live
++  image for procfs under the process-local exec MM gate. The gate is taken
++  before the filesystem context by `begin_exec` and held through credential
++  publication. The inspection path tries the gate without waiting and
++  releases it before walking the pinned MM.
+ - `ptrace::check_read_fs_creds_access` supplies the `/proc/<pid>/fdinfo/<fd>`
+   access decision (`PTRACE_MODE_READ_FSCREDS` semantics): provider kprocess,
+   consumer procfs, direction kprocess -> consumer. It passes same-thread-group
+diff --git a/process/kprocess/docs/security.md b/process/kprocess/docs/security.md
+index 0288c181df5d0b15b7ba0708bee891891b114e82..9775a2b0b3b60a30c50380fbb30c8e11a06cc805 100644
+--- a/process/kprocess/docs/security.md
++++ b/process/kprocess/docs/security.md
+@@ -111,6 +111,7 @@ their existing Arc ownership.
+ | `capability::target_capabilities` | Caller-provided PID plus the caller's explicit observer PID namespace; ksyscall `capget` consumer into kprocess credential provider | PID zero selects the caller; a positive PID is resolved through the observer namespace projection into the root-keyed live task index, then to the target's objective `real_cred` capability sets, including an unreaped exited leader's retained credentials. An invisible or unresolvable PID returns NoSuchProcess (`ESRCH`). Any caller may read these objective sets without ptrace authorization, matching Linux `capget`; subjective credentials are never reported. The syscall layer owns ABI/version validation and supplies its active namespace. |
+ | `PidFd::fdinfo_pid` | Captured thread identity token and PID namespace into fdinfo `Pid:` reporting | A thread pidfd reports its tid only while `lookup::task` resolves that tid to a task whose immutable identity token equals the captured one; exit, exec leader takeover or tid reuse yields `-1`. The token is never derived from user input and cannot be forged, so a recycled tid is never reported as the original thread. The value is additionally namespace-scoped: only an observer in the thread's captured namespace or an ancestor receives the root tid, and a child/sibling observer receives `0` as `pid_nr_ns` would; process pidfds keep their per-namespace projection lookup. The printed number is a snapshot of the pid handle the pidfd retains; it cannot be recycled to another task while the pidfd lives. |
+ | `ptrace::check_read_real_creds_access` | Caller/target threads into access decision | Same-process access succeeds; otherwise caller real IDs must match target real/effective/saved IDs and target permitted capabilities must be contained in the caller's permitted set. Effective `CAP_SYS_PTRACE` overrides both checks. Failure returns OperationNotPermitted. |
++| `Thread::try_capture_address_space_for_inspection` | Caller and target threads into an authorized, live MM snapshot capability | Enforces filesystem-credential ptrace read access while preventing an exec MM/credential mismatch. Returns WouldBlock during the target's exec, PermissionDenied on denied access, and NoSuchProcess for a missing live MM. The caller owns the handle in sleepable context, outside the exec gate. |
+ | `ptrace::check_read_fs_creds_access` | Caller/target threads into `/proc/<pid>/fdinfo/<fd>` read authorization | Same-thread-group access succeeds; otherwise caller fsuid/fsgid must match all target real/effective/saved UID/GID values and target permitted capabilities must be contained in the caller's effective set. Effective `CAP_SYS_PTRACE` overrides both checks. Failure returns OperationNotPermitted, which procfs maps to `EACCES`. |
+ | Cgroup migration | Target group and authorization callback into membership transaction | Requires published members/source, runs callback under stable process cgroup gate, then delegates atomic group migration. Callback decides filesystem-owned authorization. |
+ | Current-thread and credential helpers | Current TaskInner into a Thread/credential view | Dereference/downcast requires a user runtime. Read-only helpers (`with_current_user_thread`, PID/TID accessors) borrow the current task instead of cloning a task handle, so hot syscall paths add no reference-count traffic. `current_fs_context` alone falls back to initial fs for kernel tasks. Commit asserts no subjective override before replacing both credential pointers. |
+diff --git a/process/kprocess/src/process.rs b/process/kprocess/src/process.rs
+index 93fdeefeaa64c004a46f29a8e3a099d54a5ae371..0e18a47e95e50df330c367e0253d84a562cf1bab 100644
+--- a/process/kprocess/src/process.rs
++++ b/process/kprocess/src/process.rs
+@@ -79,6 +79,8 @@ pub struct Process {
+     group_exit: SpinNoIrq<ThreadGroupExitState>,
+     /// Process-wide `exec` serialization gate (Linux `cred_guard_mutex`).
+     exec_gate: exec_gate::ExecGate,
++    /// Serializes inspection with the exec MM and credential transition.
++    exec_mm_gate: Mutex<()>,
+     /// Readiness source for a user namespace whose ID maps a process may be
+     /// waiting on before it first enters user space.
+     lifecycle: ProcessLifecycleState,
+@@ -597,6 +599,7 @@ impl Process {
+             cgroup_target: Mutex::new(None),
+             group_exit: SpinNoIrq::new(ThreadGroupExitState::default()),
+             exec_gate: exec_gate::ExecGate::new(),
++            exec_mm_gate: Mutex::new(()),
+             pdeath_signal: AtomicU32::new(0),
+             saved_aux: SpinNoIrq::new(
+                 parent
+diff --git a/process/kprocess/src/process/exec_fs.rs b/process/kprocess/src/process/exec_fs.rs
+index 8dceed78649772aca0eaffefb7994c53606186ef..e9750ff06187b57b5a03e5b660728edd93307b3c 100644
+--- a/process/kprocess/src/process/exec_fs.rs
++++ b/process/kprocess/src/process/exec_fs.rs
+@@ -7,10 +7,11 @@
+ use alloc::sync::Arc;
+ 
+ use fs_context::{ExecAdmission, FsStruct};
+-use kerrno::KResult;
+-use ksync::Mutex;
++use kerrno::{KError, KResult};
++use ksync::{Mutex, MutexGuard};
+ 
+ use super::Process;
++use crate::{LiveAddressSpace, Thread};
+ 
+ /// Holds the filesystem-context admission for an exec transition.
+ ///
+@@ -18,12 +19,13 @@ use super::Process;
+ /// every error path automatically reopens the context for `CLONE_FS` adoption.
+ /// A shared admission changes nothing and only records that the exec is unsafe.
+ #[must_use = "the exec transition stays active until the guard is dropped"]
+-pub struct ExecFsGuard {
++pub struct ExecFsGuard<'a> {
+     fs_context: Arc<Mutex<FsStruct>>,
+     shared: bool,
++    _exec_mm_guard: MutexGuard<'a, ()>,
+ }
+ 
+-impl ExecFsGuard {
++impl ExecFsGuard<'_> {
+     /// Returns whether another process owned the context during exec admission.
+     ///
+     /// A shared context corresponds to Linux `LSM_UNSAFE_SHARE`; the exec must
+@@ -33,7 +35,7 @@ impl ExecFsGuard {
+     }
+ }
+ 
+-impl Drop for ExecFsGuard {
++impl Drop for ExecFsGuard<'_> {
+     fn drop(&mut self) {
+         if !self.shared {
+             self.fs_context.lock().end_exec();
+@@ -51,16 +53,47 @@ impl Process {
+     /// until the returned guard is dropped. A shared admission records the
+     /// unsafe state without blocking further adoption, matching Linux.
+     ///
++    /// The target's MM inspection gate is acquired before the FS context.
++    /// Keep the guard through publication of the new MM and credentials.
++    ///
+     /// # Errors
+     ///
+     /// Returns [`kerrno::KError::NoSuchProcess`] when this process has already
+     /// released its filesystem context.
+-    pub fn begin_exec(&self) -> KResult<ExecFsGuard> {
++    pub fn begin_exec(&self) -> KResult<ExecFsGuard<'_>> {
++        let exec_mm_guard = self.exec_mm_gate.lock();
+         let fs_context = self.fs_context()?;
+         let shared = match fs_context.lock().begin_exec() {
+             ExecAdmission::Exclusive => false,
+             ExecAdmission::Shared => true,
+         };
+-        Ok(ExecFsGuard { fs_context, shared })
++        Ok(ExecFsGuard {
++            fs_context,
++            shared,
++            _exec_mm_guard: exec_mm_guard,
++        })
++    }
++}
++
++impl Thread {
++    /// Captures the target MM with filesystem-credential ptrace read access.
++    ///
++    /// The inspection gate prevents a snapshot of the new image from using
++    /// pre-exec credentials. The returned live handle remains bound to the
++    /// captured image after the gate is released.
++    ///
++    /// # Errors
++    ///
++    /// Returns `WouldBlock` during an exec transition, `PermissionDenied` on
++    /// denied access, or `NoSuchProcess` when there is no live MM.
++    pub fn try_capture_address_space_for_inspection(
++        &self,
++        caller: &Thread,
++    ) -> KResult<LiveAddressSpace> {
++        let process = self.process();
++        let _exec_mm_guard = process.exec_mm_gate.try_lock().ok_or(KError::WouldBlock)?;
++        crate::ptrace::check_read_fs_creds_access(caller, self)
++            .map_err(|_| KError::PermissionDenied)?;
++        process.address_space()
+     }
+ }

@@ -1,0 +1,1622 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 09eed29ce1b9b815c14b64e4f8b30a2a68893293..a175718f2ee52c44bf023aef142683c30d3fff6c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4441,6 +4441,7 @@ dependencies = [
+  "arrayvec",
+  "bitflags 2.13.2",
+  "bitmaps",
++ "hashbrown 0.16.1",
+  "karch",
+  "kbuild_config",
+  "kcpu_id_map",
+diff --git a/fs/filesystems/procfs/docs/design.md b/fs/filesystems/procfs/docs/design.md
+index fab5ec267cc15be09c3f24a680d019aa11fa2d0b..cfa686b62c070d9484622b159b29510f64795366 100644
+--- a/fs/filesystems/procfs/docs/design.md
++++ b/fs/filesystems/procfs/docs/design.md
+@@ -390,8 +390,10 @@ Linux field order. `SigPnd`,
+ `ShdPnd`, and `SigBlk` come from one `ThreadSignalManager::masks()` snapshot, so
+ they describe one `SigLock` critical section; `SigIgn`/`SigCgt` need the separate
+ handler lock and may reflect a different instant. `VmSize` is the sum of VMA
+-lengths, not the fixed address-space window span; it is omitted when the task
+-has no live MM, while the positional `stat` field remains numeric `0`.
++lengths. `VmRSS` follows it and reports the present user RAM mapped by the same
++MM snapshot. Both use KiB, with the Linux `kB` suffix. `stat` reports
++`vsize` in bytes and field 24 (`rss`) in 4 KiB pages. Without a live MM,
++`status` omits both fields and `stat` prints zero for each.
+ `Threads` uses the unreleased membership count, so an exited-but-unreaped group
+ leader still counts. `Cpus_allowed` and `Cpus_allowed_list` use the runtime CPU
+ count for the top-chunk width and list bounds; `Mems_allowed` and
+@@ -522,8 +524,7 @@ open-file or post-exit lifetime semantics.
+ Maps retains an O(VMA-count) copied list and clones path strings while holding
+ the MM mutex. Addresses use a minimum width of 12 hex digits and device numbers
+ are rendered as `00:00`. Status is a subset rather than Linux's full field set.
+-MM has no resident-page accounting, so `VmRSS` is omitted and `stat.rss` is a
+-positional `0` placeholder, not a measurement. `Mems_allowed*` are fixed
++Resident memory counts shared or aliased leaves per mapping. `Mems_allowed*` are fixed
+ single-node values, not a rendering of Linux's `MAX_NUMNODES`-wide mask. Status
+ samples each subsystem in sequence and does not promise a global atomic
+ snapshot. Namespace inode numbers come from each owning subsystem's allocator
+diff --git a/fs/filesystems/procfs/docs/security.md b/fs/filesystems/procfs/docs/security.md
+index 1213a13baff743dc67ca58ec2d20be3bb8e31427..c848ad2b49ed7c25618f0ef04134e10968cdb6bd 100644
+--- a/fs/filesystems/procfs/docs/security.md
++++ b/fs/filesystems/procfs/docs/security.md
+@@ -326,11 +326,11 @@ The retained maps capability preserves MM/heap identity, not a frozen image or
+ a transaction spanning procfs reads. Same-image changes remain observable on
+ recollection. Retention can outlive task exit and delay last-user MM cleanup;
+ Linux-exact lifetime compatibility is not promised. Exec replacement,
+-hardware-root switching and shared-brk policy are outside procfs. MM has no
+-resident-page accounting, so `status` omits `VmRSS` and `stat.rss` is a fixed
+-positional placeholder rather than a disclosure of resident pages. Placeholder
+-statistics, single-node `Mems_allowed*`, and namespace identities are described
+-in `design.md`.
++hardware-root switching and shared-brk policy are outside procfs. `VmRSS` and
++`stat.rss` expose aggregate resident user RAM under the task files' visibility
++rules. The page-table sample excludes device leaves and exposes no physical
++addresses. Placeholder statistics, single-node `Mems_allowed*`, and namespace
++identities are described in `design.md`.
+ 
+ ## Audit Checklist
+ 
+diff --git a/fs/filesystems/procfs/src/basic_nodes/root.rs b/fs/filesystems/procfs/src/basic_nodes/root.rs
+index ee6cd7b57e43e45fadbf91ec20eceb6f59b62464..98e9bd944b0710291af417dec911c4023acc0ea3 100644
+--- a/fs/filesystems/procfs/src/basic_nodes/root.rs
++++ b/fs/filesystems/procfs/src/basic_nodes/root.rs
+@@ -229,7 +229,7 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
+                     let Ok(task) = procfs::thread_task(tid) else {
+                         continue;
+                     };
+-                    let stat = TaskStat::from_thread(&task);
++                    let stat = TaskStat::from_thread_without_memory(&task);
+                     user = user.saturating_add(stat.utime);
+                     system = system.saturating_add(stat.stime);
+                     if stat.state == 'R' {
+diff --git a/fs/filesystems/procfs/src/task_nodes/root.rs b/fs/filesystems/procfs/src/task_nodes/root.rs
+index a614bce2fda37358c8f3317a3227c2894aa64ad3..9fccec225a64db874f280b3a257f0e9ec49ee4b1 100644
+--- a/fs/filesystems/procfs/src/task_nodes/root.rs
++++ b/fs/filesystems/procfs/src/task_nodes/root.rs
+@@ -272,12 +272,12 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
+             local_gid(status, status.cred.fsgid())
+         ),
+     );
+-    // Linux's `proc_pid_status()` emits `VmSize` only when the task has an
+-    // address space; do not turn an absent MM into a misleading `0 kB` line.
+-    if let Some(vsize) = stat.vsize {
++    // Linux's `proc_pid_status()` emits memory sizes only for a live MM.
++    if let (Some(vsize), Some(rss_bytes)) = (stat.vsize, stat.rss_bytes) {
+         // Linux `task_mem()` uses `seq_put_decimal_ull_width(..., 8)`, i.e.
+         // a right-aligned decimal field followed by a literal " kB".
+         push_status_line(&mut out, format_args!("VmSize:\t{:>8} kB", vsize / 1024));
++        push_status_line(&mut out, format_args!("VmRSS:\t{:>8} kB", rss_bytes / 1024));
+     }
+     push_status_line(&mut out, format_args!("Threads:\t{}", stat.num_threads));
+     push_status_line(&mut out, format_args!("SigPnd:\t{:016x}", stat.signal));
+diff --git a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+index caffa60180c60356466b90ede996c2d082929416..4b3863bf59c2adac72ea7fcb7b8b870e18322b81 100644
+--- a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
++++ b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+@@ -12,9 +12,8 @@ use unittest::{assert, assert_eq, def_test};
+ 
+ use super::{
+     MapsEntry, PROC_MAPS_ADDR_WIDTH, PROC_MAPS_PATH_COLUMN, ProcNsKind, TaskStatus,
+-    format_oom_score_adj, format_task_status, maps_permissions,
+-    namespace_identity, parse_oom_score_adj_input, render_maps_line, special_mapping_name,
+-    task_namespace_inode,
++    format_oom_score_adj, format_task_status, maps_permissions, namespace_identity,
++    parse_oom_score_adj_input, render_maps_line, special_mapping_name, task_namespace_inode,
+ };
+ 
+ fn task_directory_path(process: alloc::sync::Weak<kprocess::Process>) -> kvfs::Path {
+@@ -135,6 +134,8 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
+             state: 'S',
+             num_threads: 3,
+             vsize: Some(8 * 1024 * 1024),
++            rss: 3,
++            rss_bytes: Some(12 * 1024),
+             signal: 0x100,
+             blocked: 0x200,
+             sigignore: 0x400,
+@@ -159,7 +160,7 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
+     assert!(status.contains("PPid:\t9\n"));
+     assert!(status.contains("Uid:\t0\t0\t0\t0\n"));
+     assert!(status.contains("Gid:\t0\t0\t0\t0\n"));
+-    assert!(status.contains("VmSize:\t    8192 kB\n"));
++    assert!(status.contains("VmSize:\t    8192 kB\nVmRSS:\t      12 kB\n"));
+     assert!(status.contains("Threads:\t3\n"));
+     assert!(status.contains("SigPnd:\t0000000000000100\n"));
+     assert!(status.contains("ShdPnd:\t0000000000002000\n"));
+@@ -223,7 +224,7 @@ fn test_task_status_escapes_name_like_linux() {
+ }
+ 
+ #[def_test]
+-fn test_task_status_omits_vm_size_without_address_space() {
++fn test_task_status_omits_memory_sizes_without_address_space() {
+     let status = format_task_status(&TaskStatus {
+         stat: TaskStat {
+             comm: "zombie".into(),
+@@ -243,6 +244,7 @@ fn test_task_status_omits_vm_size_without_address_space() {
+     .unwrap();
+ 
+     assert!(!status.contains("VmSize:"));
++    assert!(!status.contains("VmRSS:"));
+     assert!(status.contains("Threads:\t0\n"));
+ }
+ 
+@@ -252,9 +254,9 @@ fn test_task_status_uses_linux_subset_field_order() {
+         stat: TaskStat {
+             comm: "order".into(),
+             pid: 34,
+-            // `Some(0)` exercises a live address space with no mapped bytes;
+-            // this field must still be present.
++            // Live address spaces with zero bytes still have both fields.
+             vsize: Some(0),
++            rss_bytes: Some(0),
+             ..Default::default()
+         },
+         tgid: 12,
+@@ -282,6 +284,7 @@ fn test_task_status_uses_linux_subset_field_order() {
+             "Uid",
+             "Gid",
+             "VmSize",
++            "VmRSS",
+             "Threads",
+             "SigPnd",
+             "ShdPnd",
+@@ -302,6 +305,7 @@ fn test_task_status_uses_linux_subset_field_order() {
+             "Mems_allowed_list",
+         ]
+     );
++    assert!(status.contains("VmSize:\t       0 kB\nVmRSS:\t       0 kB\n"));
+ }
+ 
+ // These fixtures publish targets but never activate them. Reader credentials
+@@ -430,6 +434,79 @@ fn read_status(file: &kvfs::VfsFile) -> kvfs::VfsResult<alloc::string::String> {
+     Err(kvfs::VfsError::BadState)
+ }
+ 
++#[def_test(user)]
++fn test_proc_memory_files_report_matching_resident_sizes() {
++    let task = ktask::current();
++    let process = task.as_thread().process();
++    let aspace = process.address_space().unwrap();
++    let start = memaddr::VirtAddr::from_usize(super::USER_HEAP_BASE);
++    let page_bytes = memaddr::PAGE_SIZE_4K;
++    let (mapped_bytes, rss_bytes) = {
++        let mut mm = aspace.lock();
++        mm.map(
++            start,
++            2 * page_bytes,
++            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
++            false,
++            memspace::VmRuntimeRef::new_anon_private(start, khal::paging::PageSize::Size4K),
++        )
++        .unwrap();
++        let before_fault = mm.resident_size();
++        assert!(
++            mm.handle_page_fault(start, khal::trap::PageFaultFlags::WRITE)
++                .is_resolved()
++        );
++        let rss_bytes = mm.resident_size();
++        assert_eq!(rss_bytes, before_fault + page_bytes as u64);
++        mm.protect(start, 2 * page_bytes, MappingFlags::empty())
++            .unwrap();
++        (mm.mapped_size(), rss_bytes)
++    };
++    let root = status_test_root();
++    let pid = process.pid();
++    let status =
++        read_status(&open_status(&root, alloc::format!("/{pid}/status")).unwrap()).unwrap();
++    let stat = read_status(&open_status(&root, alloc::format!("/{pid}/stat")).unwrap()).unwrap();
++    aspace.lock().unmap(start, 2 * page_bytes).unwrap();
++
++    // The suffix begins with field 3 after the parenthesized task name.
++    let fields = stat.rsplit_once(')').unwrap().1;
++    let rss_pages = fields
++        .split_whitespace()
++        .nth(21)
++        .unwrap()
++        .parse::<u64>()
++        .unwrap();
++    assert_eq!(rss_pages * page_bytes as u64, rss_bytes);
++    assert!(status.contains(&alloc::format!(
++        "VmSize:\t{:>8} kB\nVmRSS:\t{:>8} kB\n",
++        mapped_bytes / 1024,
++        rss_pages * 4,
++    )));
++}
++
++#[def_test(user, serial)]
++fn test_proc_memory_files_handle_detached_address_space() {
++    let target = status_credential_target(kcred::Cred::root(), false).unwrap();
++    let process = target.task().as_thread().process();
++    assert!(process.memory_sizes().is_some());
++    // Detach the inactive child's MM as exit does. The reader still owns the
++    // shared MM, so this exercises the target's binding rather than teardown.
++    assert!(!process.exit_mm().unwrap());
++    let root = status_test_root();
++    let pid = process.pid();
++    let status =
++        read_status(&open_status(&root, alloc::format!("/{pid}/status")).unwrap()).unwrap();
++    let stat = read_status(&open_status(&root, alloc::format!("/{pid}/stat")).unwrap()).unwrap();
++    assert!(
++        !status
++            .lines()
++            .any(|line| line.starts_with("VmSize:") || line.starts_with("VmRSS:"))
++    );
++    let fields = stat.rsplit_once(')').unwrap().1;
++    assert_eq!(fields.split_whitespace().nth(21), Some("0"));
++}
++
+ #[def_test(user, serial)]
+ fn test_status_root_credential_columns_remain_zero() {
+     let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(71, 81));
+diff --git a/mm/filemap/src/private.rs b/mm/filemap/src/private.rs
+index bd407ddacd3781b74426f2c3fbb2573520c7be45..d2dac3aa3450147e6aa67876a9385f0410252c4f 100644
+--- a/mm/filemap/src/private.rs
++++ b/mm/filemap/src/private.rs
+@@ -174,7 +174,7 @@ impl FilePrivateRuntime {
+                     // Cleared leaves keep their physical holds in PTE
+                     // retirement. Content tokens need no completion wait.
+                     matches!(
+-                        pgtbl.query(self.start + offset as usize),
++                        pgtbl.resident_page_size(self.start + offset as usize),
+                         Err(PagingError::NotMapped)
+                     )
+                 });
+diff --git a/mm/filemap/ut-tests/private.rs b/mm/filemap/ut-tests/private.rs
+index 52d00d3ae3f8a31df71f7b1d5b381a0ada3dd659..f389fc4c1fb22641a9533d0496525784690d19a3 100644
+--- a/mm/filemap/ut-tests/private.rs
++++ b/mm/filemap/ut-tests/private.rs
+@@ -963,14 +963,16 @@ fn clear_releases_private_file_tokens_with_vmas_and_ptes() {
+ }
+ 
+ #[def_test]
+-fn mprotect_none_releases_file_pin_before_read_access_is_restored() {
++fn mprotect_none_retains_file_pin_until_invalidation() {
+     let (runtime, mm, _file) = mapped_readonly_cache_pages("mprotect-none-private-pin", 1);
+     assert!(runtime.file_pages.lock().contains_key(&0));
+ 
+     mm.lock()
+         .protect(runtime.start, runtime.len, MappingFlags::empty())
+         .expect("protect with no access");
+-    assert!(runtime.file_pages.lock().is_empty());
++    assert!(runtime.file_pages.lock().contains_key(&0));
++    assert!(mm.lock().page_table().query(runtime.start).is_err());
++    assert_eq!(mm.lock().resident_size(), PAGE_SIZE_4K as u64);
+ 
+     mm.lock()
+         .protect(
+@@ -979,14 +981,19 @@ fn mprotect_none_releases_file_pin_before_read_access_is_restored() {
+             MappingFlags::USER | MappingFlags::READ,
+         )
+         .expect("restore read access");
+-    assert!(
+-        mm.lock()
+-            .handle_page_fault(runtime.start, PageFaultFlags::READ)
+-            .is_resolved()
+-    );
++    assert!(mm.lock().page_table().query(runtime.start).is_ok());
+     assert!(runtime.file_pages.lock().contains_key(&0));
+     assert!(runtime.anon.page_at(0).is_none());
+ 
++    mm.lock()
++        .protect(runtime.start, runtime.len, MappingFlags::empty())
++        .expect("revoke access before invalidation");
++    mm.lock()
++        .invalidate_present(runtime.start, runtime.len)
++        .expect("invalidate inaccessible file page");
++    assert!(runtime.file_pages.lock().is_empty());
++    assert_eq!(mm.lock().resident_size(), 0);
++
+     mm.lock()
+         .unmap(runtime.start, runtime.len)
+         .expect("cleanup mapping");
+diff --git a/mm/memspace/docs/design.md b/mm/memspace/docs/design.md
+index ad7f2608704d8ad66f306299fb8f26d4bd242384..bd24615f53cdc4ee8b4dc41c8cfbecbca50dcb3b 100644
+--- a/mm/memspace/docs/design.md
++++ b/mm/memspace/docs/design.md
+@@ -577,6 +577,14 @@ completes required invalidation before releasing retired PTE holds; destination
+ holds independently retain the relocated pages. This completion boundary has no
+ ordinary error return or failed-flush retention path.
+ 
++## Address-space memory sizes
++
++The VMA set provides the total mapped virtual bytes. The page table provides
++resident user RAM bytes from present mappings and resident leaves retained
++behind PROT_NONE, including huge leaves. Sampling
++does not fault in demand-paged VMAs. A caller that needs both values from the
++same mapping state holds the owning MM mutex for both queries.
++
+ ## Kernel mapping execution context
+ 
+ `KernelLayout` serializes runtime readers, PTE edits and synchronous TLB completion
+diff --git a/mm/memspace/src/aspace.rs b/mm/memspace/src/aspace.rs
+index fc62718371184587bb3f60e497e75ad154daa482..1d26f7c00f00398b3fc24836c35099b885e7283f 100644
+--- a/mm/memspace/src/aspace.rs
++++ b/mm/memspace/src/aspace.rs
+@@ -632,6 +632,11 @@ impl MmSpace {
+             };
+             {
+                 let mut modify = self.pgtbl.modify();
++                if flags.is_empty() {
++                    modify
++                        .retain_inaccessible_user_pages(protect_range.start, protect_range.size())
++                        .map_err(map_paging_err)?;
++                }
+                 let result = runtime.protect(protect_range, flags, &mut modify);
+                 modify.finish();
+                 result?;
+@@ -1388,6 +1393,7 @@ impl MmSpace {
+                 runtime.open(vma.range(), vma.flags())?;
+             }
+             VmRuntimeRef::AnonShared(_) => {}
++            _ if vma.flags().is_empty() => {}
+             _ => runtime.map(vma.range(), vma.flags(), &mut self.pgtbl.modify())?,
+         }
+         let target_runtime =
+@@ -1778,7 +1784,7 @@ impl MmSpace {
+         let mut modify = self.pgtbl.modify();
+         let result = (|| {
+             for vaddr in pages {
+-                let (_, _, source_page_size) = match modify.query(vaddr) {
++                let source_page_size = match modify.resident_page_size(vaddr) {
+                     Ok(entry) => entry,
+                     Err(PagingError::NotMapped) => continue,
+                     Err(err) => return Err(map_paging_err(err)),
+@@ -2083,6 +2089,13 @@ impl MmSpace {
+     pub fn mapped_size(&self) -> u64 {
+         self.vmas().map(|vma| vma.size() as u64).sum()
+     }
++
++    /// Returns the bytes currently resident in user RAM mappings.
++    ///
++    /// Sampling residency leaves demand-paged mappings untouched.
++    pub fn resident_size(&self) -> u64 {
++        self.pgtbl.resident_user_bytes()
++    }
+ }
+ 
+ impl fmt::Debug for MmSpace {
+diff --git a/mm/memspace/src/backend/private.rs b/mm/memspace/src/backend/private.rs
+index eb724d079353d7b68008538376cb78e7319e5e9b..eae37b1bf1e066c2016ffac3781a4f8dcd44d0d0 100644
+--- a/mm/memspace/src/backend/private.rs
++++ b/mm/memspace/src/backend/private.rs
+@@ -673,10 +673,12 @@ fn rollback_private_fork_pages(
+         if let Ok((_paddr, _flags, unmapped_size)) = new_pgtbl.unmap(page.vaddr) {
+             assert_eq!(unmapped_size, page_size);
+         }
+-        let restored_size = old_pgtbl
+-            .protect(page.vaddr, page.parent_flags)
+-            .map_err(super::map_paging_err)?;
+-        assert_eq!(restored_size, page_size);
++        if !page.parent_flags.is_empty() {
++            let restored_size = old_pgtbl
++                .protect(page.vaddr, page.parent_flags)
++                .map_err(super::map_paging_err)?;
++            assert_eq!(restored_size, page_size);
++        }
+     }
+     old_pgtbl.finish();
+     new_pgtbl.finish();
+@@ -747,7 +749,25 @@ pub fn clone_private_object_pages_for_fork(
+                     parent_flags,
+                 });
+             }
+-            Err(PagingError::NotMapped) => {}
++            Err(PagingError::NotMapped) => {
++                match old_pgtbl.copy_inaccessible_leaf_to(vaddr, new_pgtbl) {
++                    Ok(true) => mapped.push(ForkMappedPage {
++                        vaddr,
++                        parent_flags: MappingFlags::empty(),
++                    }),
++                    Ok(false) => {}
++                    Err(err) => {
++                        rollback_private_fork_pages(
++                            &mapped,
++                            None,
++                            ctx.page_size,
++                            old_pgtbl,
++                            new_pgtbl,
++                        )?;
++                        return Err(super::map_paging_err(err));
++                    }
++                }
++            }
+             Err(_) => {
+                 rollback_private_fork_pages(&mapped, None, ctx.page_size, old_pgtbl, new_pgtbl)?;
+                 return Err(KError::BadAddress);
+diff --git a/mm/memspace/ut-tests/fault.rs b/mm/memspace/ut-tests/fault.rs
+index 756625e37710071bac633699aba241f481c07f5a..2c10e32e9638d8d2931ce87be7e9c48189486b1a 100644
+--- a/mm/memspace/ut-tests/fault.rs
++++ b/mm/memspace/ut-tests/fault.rs
+@@ -2,11 +2,15 @@
+ // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+ // See LICENSES for license details.
+ 
+-use khal::trap::PageFaultFlags;
+-use memaddr::VirtAddr;
++use khal::{
++    paging::{MappingFlags, PageSize},
++    trap::PageFaultFlags,
++};
++use memaddr::{PAGE_SIZE_4K, VirtAddr};
+ use unittest::def_test;
+ 
+ use super::{FaultInput, FaultOutcome};
++use crate::{MmSpace, VmRuntimeRef};
+ 
+ #[def_test]
+ fn fault_input_preserves_trap_address_and_access() {
+@@ -26,3 +30,107 @@ fn fault_outcome_classifies_success_retry_and_bus() {
+     assert!(!FaultOutcome::AccessDenied.is_retryable());
+     assert!(FaultOutcome::BusError.is_bus_error());
+ }
++
++#[def_test]
++fn resident_size_tracks_demand_paged_anonymous_ram() {
++    let owner = alloc::sync::Arc::new(ksync::Mutex::new(MmSpace::new_user_empty().unwrap()));
++    let mut aspace = owner.lock();
++    let start = aspace.base();
++    let second_page = start + PAGE_SIZE_4K;
++    let size_bytes = 2 * PAGE_SIZE_4K;
++    aspace
++        .map(
++            start,
++            size_bytes,
++            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
++            false,
++            VmRuntimeRef::new_anon_private(start, PageSize::Size4K),
++        )
++        .unwrap();
++
++    assert_eq!(aspace.mapped_size(), size_bytes as u64);
++    assert_eq!(aspace.resident_size(), 0);
++    assert!(
++        aspace
++            .handle_page_fault(second_page, PageFaultFlags::WRITE)
++            .is_resolved()
++    );
++    aspace.write(second_page, &[42]).unwrap();
++    let original = aspace.page_table().query(second_page).unwrap().0;
++    assert_eq!(kalloc::user_mapping_count(original), Some(1));
++    assert_eq!(aspace.resident_size(), PAGE_SIZE_4K as u64);
++
++    aspace
++        .protect(start, size_bytes, MappingFlags::empty())
++        .unwrap();
++    aspace
++        .protect(start, size_bytes, MappingFlags::empty())
++        .unwrap();
++    assert_eq!(aspace.resident_size(), PAGE_SIZE_4K as u64);
++    assert!(aspace.page_table().query(second_page).is_err());
++    assert_eq!(kalloc::user_mapping_count(original), Some(0));
++    assert!(
++        !aspace
++            .handle_page_fault(second_page, PageFaultFlags::READ)
++            .is_resolved()
++    );
++
++    let child = aspace.try_clone().unwrap();
++    let mut child = child.lock();
++    assert_eq!(child.resident_size(), PAGE_SIZE_4K as u64);
++    assert!(child.page_table().query(second_page).is_err());
++    assert_eq!(kalloc::user_mapping_count(original), Some(0));
++    let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
++    child.protect(start, size_bytes, flags).unwrap();
++    assert_eq!(kalloc::user_mapping_count(original), Some(1));
++    assert!(
++        !child
++            .page_table()
++            .query(second_page)
++            .unwrap()
++            .1
++            .contains(MappingFlags::WRITE)
++    );
++    assert!(
++        child
++            .handle_page_fault(second_page, PageFaultFlags::WRITE)
++            .is_resolved()
++    );
++    child.write(second_page, &[43]).unwrap();
++    let child_page = child.page_table().query(second_page).unwrap().0;
++    assert_ne!(child_page, original);
++    assert_eq!(kalloc::user_mapping_count(child_page), Some(1));
++    assert_eq!(kalloc::user_mapping_count(original), Some(0));
++
++    aspace.protect(start, size_bytes, flags).unwrap();
++    assert_eq!(kalloc::user_mapping_count(original), Some(1));
++    let mut data = [0];
++    aspace.read(second_page, &mut data).unwrap();
++    assert_eq!(data, [42]);
++    assert_eq!(aspace.resident_size(), PAGE_SIZE_4K as u64);
++    aspace
++        .protect(start, size_bytes, MappingFlags::empty())
++        .unwrap();
++    let destination = start + size_bytes;
++    let source = aspace.resolve_mremap_source(start, size_bytes).unwrap();
++    aspace
++        .relocate_mapping(&source, destination, size_bytes, false, &owner)
++        .unwrap();
++    assert_eq!(aspace.resident_size(), PAGE_SIZE_4K as u64);
++    assert!(aspace.page_table().resident_page_size(second_page).is_err());
++    assert_eq!(
++        aspace
++            .page_table()
++            .resident_page_size(destination + PAGE_SIZE_4K),
++        Ok(PageSize::Size4K)
++    );
++    assert_eq!(kalloc::user_mapping_count(original), Some(0));
++    aspace.protect(destination, size_bytes, flags).unwrap();
++    assert_eq!(kalloc::user_mapping_count(original), Some(1));
++    aspace
++        .protect(destination, size_bytes, MappingFlags::empty())
++        .unwrap();
++    assert_eq!(kalloc::user_mapping_count(original), Some(0));
++    aspace.clear();
++    assert_eq!(aspace.resident_size(), 0);
++}
+diff --git a/mm/page_table/Cargo.toml b/mm/page_table/Cargo.toml
+index 64ed8daf9e39dd5c2bb805ba0208d7a2354cfb67..ff2cf4c542968ea211de0f29650826c241b93408 100644
+--- a/mm/page_table/Cargo.toml
++++ b/mm/page_table/Cargo.toml
+@@ -18,6 +18,7 @@ smp = []
+ arrayvec = { version = "0.7", default-features = false }
+ bitflags = "2.9"
+ bitmaps = { version = "3.2", default-features = false, optional = true }
++hashbrown.workspace = true
+ kiface.workspace = true
+ kcpu_id_map.workspace = true
+ memaddr = { workspace = true }
+diff --git a/mm/page_table/docs/design.md b/mm/page_table/docs/design.md
+index 9a280ecb3a4121e77c57442b4276951a4b50b353..e7ca5e02ec95345e92d5ce2042d316e65b5b81d1 100644
+--- a/mm/page_table/docs/design.md
++++ b/mm/page_table/docs/design.md
+@@ -187,6 +187,12 @@ For a four-level page table:
+ 
+ Three-level page tables (Sv39) skip P4 and start at P3.
+ 
++Resident user memory is measured by walking allocated page-table subtrees and
++summing present user RAM leaves at their mapped sizes. The walk skips borrowed
++kernel roots and device or uncached leaves. Each virtual mapping contributes
++its own bytes, including aliases of the same physical frame. RISC-V uses RSW
++bit 9 to retain the device or uncached classification for this calculation.
++
+ ### Mapping Creation (`walk_page_table_create!`)
+ 
+ 1. Walk the page table levels. If an intermediate entry is unused, call
+@@ -717,6 +723,10 @@ The frame provider observes changes to present, cacheable user leaves in user
+ page tables. Each leaf contributes one mapping per covered base frame. The
+ provider looks up ordinary RAM and skips uncovered or permanently reserved
+ frames. Kernel page tables and borrowed subtrees contribute no extra mappings.
++A user leaf retained for RSS after access is revoked (`PROT_NONE`) has a
++cleared hardware slot. It leaves the present mapping count on revocation and
++re-enters it on restoration. Moving or retiring the software-only entry
++does not change that count.
+ 
+ The update follows PTE publication under exclusive table access and precedes
+ release of the old backing. A permission update with the same eligible
+diff --git a/mm/page_table/docs/security.md b/mm/page_table/docs/security.md
+index 6ca66449e75503a610602f7797ba06df4802f65b..c2812a20e912097e8c5cd6b35a6c4d8fce2210e3 100644
+--- a/mm/page_table/docs/security.md
++++ b/mm/page_table/docs/security.md
+@@ -104,7 +104,12 @@ supported PTE types, its size is exactly `ENTRY_COUNT * size_of::<PTE>()`,
+ or 512 × 8 = 4096 bytes. The PTE types implement `Copy` and have no destructor
+ side effects. The frame must remain live throughout every access to the slice.
+ 
+-**Callers**: `walk_page_table!` in `ref` mode, `dealloc_tree()`, and `next_table()`.
++**Callers**: `walk_page_table!` in `ref` mode, `dealloc_tree()`, `next_table()`,
++and the resident-memory walk. The resident-memory walk visits only owned
++subtrees and decodes leaf flags without accessing the mapped physical frames.
++Inaccessible user RAM is counted from separate software entries holding the
++original mapping; their hardware descriptors remain clear until access is
++restored. Normal translation never uses the software entries.
+ Root access relies on ownership of the allocated root frame. Descending into a
+ subtable relies on the intermediate entry identifying a live table frame;
+ `next_table()` and `next_table_mut()` reject a zero physical address,
+@@ -171,6 +176,18 @@ creates no extra hold; mutation moves the recovered hold into bounded retirement
+ storage, and only confirmed invalidation releases it. Destruction instead
+ requires hardware quiescence and required retirement before walking live leaves.
+ 
++An inaccessible leaf transfers its existing ownership from the hardware slot
++to a private software entry under the exclusive page-table guard. The cleared
++hardware slot is recorded for synchronous invalidation before the protection
++operation returns. Reapplying access transfers that same ownership back to
++the slot. Relocation and fork acquire an independent hold before publishing
++a second software entry, so either side can still be removed independently.
++Direct and sparse unmap remove the software entry before recovering its hold.
++The sparse walk checks only the base of each visited descriptor. Full exit
++takes the entire software table and queues its transfers for retirement.
++Dropping an inactive table recovers any remaining transfers after the same
++hardware-quiescence boundary as for hardware leaves.
++
+ The HAL implementation in `arch/khal/src/paging.rs` converts byte length to
+ base-page count and calls `PageRef::from_raw` for that exact transfer. This is
+ a provider trust boundary, not a general PA-to-owner lookup. Raw-only
+diff --git a/mm/page_table/src/arch/riscv.rs b/mm/page_table/src/arch/riscv.rs
+index 258ce6427f6aa1c6a852a747993ff58d9fca1ba7..197930500a6b61c1cafd2f124cef0fc45d2fe071 100644
+--- a/mm/page_table/src/arch/riscv.rs
++++ b/mm/page_table/src/arch/riscv.rs
+@@ -31,6 +31,8 @@ bitflags::bitflags! {
+         const G =   1 << 5;
+         const A =   1 << 6;
+         const D =   1 << 7;
++        // RSW bit used for accounting because the base PTE has no memory type.
++        const NON_RAM = 1 << 9;
+     }
+ }
+ 
+@@ -52,6 +54,9 @@ impl From<RvFlags> for PagingFlags {
+         if f.contains(RvFlags::U) {
+             ret |= Self::USER;
+         }
++        if f.contains(RvFlags::NON_RAM) {
++            ret |= Self::UNCACHED;
++        }
+         ret
+     }
+ }
+@@ -75,6 +80,9 @@ impl From<PagingFlags> for RvFlags {
+         if f.contains(PagingFlags::USER) {
+             ret |= Self::U;
+         }
++        if f.intersects(PagingFlags::DEVICE | PagingFlags::UNCACHED) {
++            ret |= Self::NON_RAM;
++        }
+         ret
+     }
+ }
+@@ -84,7 +92,8 @@ impl From<PagingFlags> for RvFlags {
+ /// A `#[repr(transparent)]` wrapper around `u64` following the RISC-V
+ /// Sv39/Sv48 PTE format. Physical addresses are stored in bits 10–53
+ /// (shifted right by 2 from the actual address). RSW bit 8 records mapping
+-/// ownership independently of permission flags and address updates.
++/// ownership independently of permission flags and address updates. RSW bit 9
++/// records device and uncached mappings for software accounting.
+ #[derive(Clone, Copy)]
+ #[repr(transparent)]
+ pub struct Rv64PageEntry(u64);
+diff --git a/mm/page_table/src/table64.rs b/mm/page_table/src/table64.rs
+index 1440c912e7c85a869581940c6e4997c2a7b03bfb..0d42530014421864582fffb379f06e8372e248c4 100644
+--- a/mm/page_table/src/table64.rs
++++ b/mm/page_table/src/table64.rs
+@@ -24,6 +24,7 @@ use core::ptr::NonNull;
+ use core::{marker::PhantomData, ops::Deref};
+ 
+ use arrayvec::ArrayVec;
++use hashbrown::HashMap;
+ #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
+ use kcpu_id_map::KCpuMask;
+ use memaddr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr};
+@@ -35,6 +36,11 @@ use crate::defs::{
+ 
+ const ENTRY_COUNT: usize = 512;
+ 
++fn is_user_ram(flags: PagingFlags) -> bool {
++    flags.contains(PagingFlags::USER)
++        && !flags.intersects(PagingFlags::DEVICE | PagingFlags::UNCACHED)
++}
++
+ #[cfg(target_arch = "aarch64")]
+ #[derive(Clone, Copy)]
+ struct UserAsidProvider {
+@@ -125,6 +131,9 @@ const fn p1_idx(vaddr: usize) -> usize {
+ /// [`modify`]: PageTable64::modify
+ pub struct PageTable64<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> {
+     root_paddr: PhysAddr,
++    // A cleared hardware descriptor can still own resident backing through
++    // this software-only entry. Keys are aligned leaf base addresses.
++    inaccessible: HashMap<usize, (PTE, PageSize)>,
+     #[cfg(feature = "copy-from")]
+     borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
+     /// `true` for kernel page tables (shared globally).
+@@ -170,6 +179,7 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
+         let root_paddr = Self::alloc_table()?;
+         Ok(Self {
+             root_paddr,
++            inaccessible: HashMap::new(),
+             #[cfg(feature = "copy-from")]
+             borrowed_entries: bitmaps::Bitmap::new(),
+             is_kernel,
+@@ -260,6 +270,47 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
+         Ok((entry.paddr().add(off), entry.flags(), size))
+     }
+ 
++    /// Returns the bytes covered by resident user mappings of normal RAM.
++    ///
++    /// Shared frames count once per mapping. The walk skips borrowed kernel
++    /// roots and device or uncached leaves, and does not populate absent pages.
++    /// Kernel tables return zero.
++    pub fn resident_user_bytes(&self) -> u64 {
++        if self.is_kernel {
++            return 0;
++        }
++        let inaccessible: u64 = self
++            .inaccessible
++            .values()
++            .map(|(_, size)| *size as u64)
++            .sum();
++        self.resident_bytes_in_table(self.root_paddr, 0) + inaccessible
++    }
++
++    fn inaccessible_leaf(&self, vaddr: M::VirtAddr) -> Option<(usize, PTE, PageSize)> {
++        if self.inaccessible.is_empty() {
++            return None;
++        }
++        [PageSize::Size4K, PageSize::Size2M, PageSize::Size1G]
++            .into_iter()
++            .find_map(|size| {
++                let base = vaddr.align_down(size).into();
++                let &(entry, stored_size) = self.inaccessible.get(&base)?;
++                (size == stored_size).then_some((base, entry, size))
++            })
++    }
++
++    /// Returns the leaf size for resident backing, including inaccessible RAM.
++    ///
++    /// Use this for mapping lifetime operations. Translation queries continue
++    /// to report inaccessible leaves as absent.
++    pub fn resident_page_size(&self, vaddr: M::VirtAddr) -> PtResult<PageSize> {
++        match self.inaccessible_leaf(vaddr) {
++            Some((_, _, size)) => Ok(size),
++            None => self.query(vaddr).map(|(_, _, size)| size),
++        }
++    }
++
+     /// Queries the present leaf entry that maps `vaddr`.
+     ///
+     /// Unlike [`query`](Self::query), this returns the base physical address
+@@ -356,10 +407,7 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
+         if self.is_kernel || !entry.is_present() {
+             return None;
+         }
+-        let flags = entry.flags();
+-        (flags.contains(PagingFlags::USER)
+-            && !flags.intersects(PagingFlags::DEVICE | PagingFlags::UNCACHED))
+-        .then(|| entry.paddr())
++        is_user_ram(entry.flags()).then(|| entry.paddr())
+     }
+ 
+     fn account_leaf_change(&self, previous: &PTE, current: &PTE, size_bytes: usize) {
+@@ -370,6 +418,28 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTable64<M, PT
+         }
+     }
+ 
++    fn resident_bytes_in_table(&self, table_paddr: PhysAddr, level: usize) -> u64 {
++        let bytes_per_leaf = 1u64 << (12 + 9 * (M::LEVELS - 1 - level));
++        let mut resident_bytes = 0;
++        for (index, entry) in self.table_of(table_paddr).iter().enumerate() {
++            #[cfg(feature = "copy-from")]
++            if level == 0 && self.borrowed_entries.get(index) {
++                continue;
++            }
++            #[cfg(not(feature = "copy-from"))]
++            let _ = index;
++
++            if level < M::LEVELS - 1 && !entry.is_huge() {
++                if entry.is_table() {
++                    resident_bytes += self.resident_bytes_in_table(entry.paddr(), level + 1);
++                }
++            } else if entry.is_present() && is_user_ram(entry.flags()) {
++                resident_bytes += bytes_per_leaf;
++            }
++        }
++        resident_bytes
++    }
++
+     fn dealloc_entry(&self, entry: &PTE, level: usize) {
+         if entry.is_unused() {
+             return;
+@@ -444,6 +514,12 @@ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> Drop for PageTabl
+             self.dealloc_entry(entry, 0);
+         }
+         H::dealloc_frame_raw(self.root_paddr());
++        for (entry, size) in self.inaccessible.values() {
++            if entry.is_managed() {
++                // SAFETY: The inactive table still owns this exact transfer.
++                drop(unsafe { H::mapping_reference_from_raw(entry.paddr(), *size as usize) });
++            }
++        }
+     }
+ }
+ 
+@@ -543,9 +619,12 @@ pub struct PageTableMut<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHan
+     /// Whether an entry was installed into a previously unused slot on an
+     /// architecture that needs no invalidation for that transition.
+     fresh_map: bool,
++    retain_inaccessible: bool,
+     retired_mapping_refs: RetiredReferences<H::MappingReference>,
+     #[cfg(unittest)]
+     sparse_entries_visited: usize,
++    #[cfg(unittest)]
++    sparse_inaccessible_probes: usize,
+ }
+ 
+ impl<M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> Deref
+@@ -564,12 +643,68 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+             inner,
+             flush: ToFlush::None,
+             fresh_map: false,
++            retain_inaccessible: false,
+             retired_mapping_refs: RetiredReferences::new(),
+             #[cfg(unittest)]
+             sparse_entries_visited: 0,
++            #[cfg(unittest)]
++            sparse_inaccessible_probes: 0,
+         }
+     }
+ 
++    /// Retains resident user RAM when an empty protection revokes all access.
++    ///
++    /// The hardware PTE is cleared and its translation is invalidated as
++    /// usual. The mapping hold remains owned by this page table until normal
++    /// protection restores access or a mapping lifetime operation removes it.
++    ///
++    /// # Errors
++    /// Returns NoMemory if residency metadata cannot be reserved, or a
++    /// page-table error if the range cannot be changed leaf by leaf.
++    pub fn retain_inaccessible_user_pages(&mut self, start: M::VirtAddr, size: usize) -> PtResult {
++        if self.inner.is_kernel {
++            return Ok(());
++        }
++        let mut cursor: usize = start.into();
++        if !cursor.is_multiple_of(PAGE_SIZE_4K) || !size.is_multiple_of(PAGE_SIZE_4K) {
++            return Err(PtError::InvalidAddress);
++        }
++        let end = cursor.checked_add(size).ok_or(PtError::InvalidAddress)?;
++        // Reserve before revocation so low memory cannot leave a partially
++        // inaccessible VMA whose protection metadata still allows access.
++        let mut count = 0;
++        while cursor < end {
++            if !M::vaddr_is_valid(cursor) {
++                return Err(PtError::InvalidAddress);
++            }
++            let addr = cursor.into();
++            let size = if let Some((_, _, size)) = self.inaccessible_leaf(addr) {
++                size
++            } else {
++                match self.get_entry_mut(addr) {
++                    Ok((entry, size)) => {
++                        if entry.is_present() && is_user_ram(entry.flags()) {
++                            count += 1;
++                        }
++                        size
++                    }
++                    Err(PtError::NotMapped) => PageSize::Size4K,
++                    Err(err) => return Err(err),
++                }
++            };
++            if !size.is_aligned(cursor) || size as usize > end - cursor {
++                return Err(PtError::MappedToHugePage);
++            }
++            cursor += size as usize;
++        }
++        self.inner
++            .inaccessible
++            .try_reserve(count)
++            .map_err(|_| PtError::NoMemory)?;
++        self.retain_inaccessible = true;
++        Ok(())
++    }
++
+     fn queue_retired_reference(&mut self, reference: H::MappingReference) {
+         if !self.flush.has_pending() {
+             // A multi-hold replacement may have drained while retiring its
+@@ -603,6 +738,15 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         }
+     }
+ 
++    fn remove_inaccessible(&mut self, base: usize) {
++        self.inner.inaccessible.remove(&base);
++        if self.inner.inaccessible.is_empty() && !self.retain_inaccessible {
++            // Drop the allocation once the final retained mapping is gone.
++            // A protection guard may still need its reserved capacity.
++            self.inner.inaccessible = HashMap::new();
++        }
++    }
++
+     fn flush_leaf(&mut self, vaddr: M::VirtAddr, size: PageSize) {
+         if size.is_huge() {
+             // A huge leaf can have cached translations throughout its range;
+@@ -732,6 +876,9 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         if !M::paddr_is_valid(paddr.as_usize()) {
+             return Err(PtError::InvalidAddress);
+         }
++        if self.inaccessible_leaf(vaddr).is_some() {
++            return Err(PtError::AlreadyMapped);
++        }
+         let entry = self.get_entry_mut_or_create(vaddr, page_size)?;
+         if !entry.is_unused() {
+             return Err(PtError::AlreadyMapped);
+@@ -798,6 +945,9 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+     ) -> PtResult {
+         let paddr = Self::validate_reference(vaddr, &reference, size)?;
+         self.ensure_mutable_subtree(vaddr)?;
++        if self.inaccessible_leaf(vaddr).is_some() {
++            return Err(PtError::AlreadyMapped);
++        }
+         if flags.is_empty() {
+             return match self.query(vaddr) {
+                 Ok(_) => Err(PtError::AlreadyMapped),
+@@ -825,7 +975,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         Ok(())
+     }
+ 
+-    /// Duplicates a present leaf without consuming its source ownership.
++    /// Duplicates a resident leaf without consuming its source ownership.
+     ///
+     /// A managed source acquires an independent hold through the provider before
+     /// destination publication. A raw source remains externally owned: its caller
+@@ -847,6 +997,13 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         if !M::vaddr_is_valid(source_address) || !M::vaddr_is_valid(destination_address) {
+             return Err(PtError::InvalidAddress);
+         }
++        if let Some((base, entry, size)) = self.inaccessible_leaf(source) {
++            if source_address != base {
++                return Err(PtError::NotAligned);
++            }
++            self.map_inaccessible(destination, entry, size)?;
++            return Ok(size);
++        }
+         let (entry, size) = self.get_entry_mut(source)?;
+         if !entry.is_present() {
+             return Err(PtError::NotMapped);
+@@ -879,6 +1036,58 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         Ok(size)
+     }
+ 
++    /// Copies an inaccessible leaf to a child, leaving lazy holes alone.
++    pub fn copy_inaccessible_leaf_to(
++        &self,
++        vaddr: M::VirtAddr,
++        child: &mut PageTableMut<'_, M, PTE, H>,
++    ) -> PtResult<bool> {
++        let Some((base, entry, size)) = self.inaccessible_leaf(vaddr) else {
++            return Ok(false);
++        };
++        if base != vaddr.into() {
++            return Err(PtError::NotAligned);
++        }
++        child.map_inaccessible(vaddr, entry, size)?;
++        Ok(true)
++    }
++
++    fn map_inaccessible(
++        &mut self,
++        destination: M::VirtAddr,
++        entry: PTE,
++        size: PageSize,
++    ) -> PtResult {
++        let base: usize = destination.into();
++        if !size.is_aligned(base) {
++            return Err(PtError::NotAligned);
++        }
++        let end = base
++            .checked_add(size as usize - 1)
++            .ok_or(PtError::InvalidAddress)?;
++        if !M::vaddr_is_valid(base) || !M::vaddr_is_valid(end) || self.inner.is_kernel {
++            return Err(PtError::InvalidAddress);
++        }
++        if self.inaccessible_leaf(destination).is_some()
++            || !self.get_entry_mut_or_create(destination, size)?.is_unused()
++        {
++            return Err(PtError::AlreadyMapped);
++        }
++        self.inner
++            .inaccessible
++            .try_reserve(1)
++            .map_err(|_| PtError::NoMemory)?;
++        if entry.is_managed() {
++            // SAFETY: The source still owns this exact hold while the destination
++            // takes an independent reference. All further publication is infallible.
++            let hold =
++                unsafe { H::mapping_reference_try_clone_from_raw(entry.paddr(), size as usize) }?;
++            let _transfer = H::mapping_reference_into_raw(hold);
++        }
++        self.inner.inaccessible.insert(base, (entry, size));
++        Ok(())
++    }
++
+     fn validate_reference(
+         vaddr: M::VirtAddr,
+         reference: &H::MappingReference,
+@@ -1123,22 +1332,57 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         if !M::vaddr_is_valid(vaddr.into()) {
+             return Err(PtError::InvalidAddress);
+         }
++        self.ensure_mutable_subtree(vaddr)?;
++        if let Some((base, old_entry, size)) = self.inaccessible_leaf(vaddr) {
++            let flags = flags_for(PteSnapshot::from_entry(&old_entry, size))?;
++            if flags.is_empty() {
++                if !self.retain_inaccessible {
++                    self.unmap(vaddr)?;
++                }
++            } else {
++                let mut replacement = old_entry;
++                replacement.set_flags(flags, size.is_huge());
++                let entry = self.get_entry_mut_or_create(base.into(), size)?;
++                debug_assert!(entry.is_unused());
++                *entry = replacement;
++                self.inner
++                    .account_leaf_change(&PTE::EMPTY, &replacement, size as usize);
++                self.remove_inaccessible(base);
++                self.flush_leaf(base.into(), size);
++            }
++            return Ok(size);
++        }
++        let retain_inaccessible = self.retain_inaccessible;
+         let (entry, size) = self.get_entry_mut(vaddr)?;
+         if !entry.is_present() {
+             return Err(PtError::NotMapped);
+         }
+         let old_entry = *entry;
+         let flags = flags_for(PteSnapshot::from_entry(&old_entry, size))?;
+-        if flags.is_empty() {
+-            entry.clear();
+-        } else {
++        if !flags.is_empty() {
+             entry.set_flags(flags, size.is_huge());
+-        }
+-        let updated_entry = *entry;
+-        self.inner
+-            .account_leaf_change(&old_entry, &updated_entry, size as usize);
+-        self.flush_leaf(vaddr, size);
+-        if flags.is_empty() {
++            let updated_entry = *entry;
++            self.inner
++                .account_leaf_change(&old_entry, &updated_entry, size as usize);
++            self.flush_leaf(vaddr, size);
++            return Ok(size);
++        }
++        if retain_inaccessible && is_user_ram(old_entry.flags()) {
++            self.inner
++                .inaccessible
++                .try_reserve(1)
++                .map_err(|_| PtError::NoMemory)?;
++            let base = vaddr.align_down(size).into();
++            self.get_entry_mut(vaddr)?.0.clear();
++            self.inner
++                .account_leaf_change(&old_entry, &PTE::EMPTY, size as usize);
++            self.inner.inaccessible.insert(base, (old_entry, size));
++            self.flush_leaf(base.into(), size);
++        } else {
++            entry.clear();
++            self.inner
++                .account_leaf_change(&old_entry, &PTE::EMPTY, size as usize);
++            self.flush_leaf(vaddr, size);
+             self.retire_mapping_reference(old_entry, size as usize);
+         }
+         Ok(size)
+@@ -1161,6 +1405,12 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         if !M::vaddr_is_valid(vaddr.into()) {
+             return Err(PtError::InvalidAddress);
+         }
++        self.ensure_mutable_subtree(vaddr)?;
++        if let Some((base, old_entry, size)) = self.inaccessible_leaf(vaddr) {
++            self.remove_inaccessible(base);
++            self.retire_mapping_reference(old_entry, size as usize);
++            return Ok((old_entry.paddr(), PagingFlags::empty(), size));
++        }
+         let (entry, size) = self.get_entry_mut(vaddr)?;
+         let previous = *entry;
+         if !previous.is_present() {
+@@ -1269,7 +1519,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         Ok(())
+     }
+ 
+-    /// Removes every present leaf in this page table's owned subtrees.
++    /// Removes every resident leaf in this page table's owned subtrees.
+     ///
+     /// Intended for final address-space teardown, with future mapping users
+     /// excluded. Walks base and huge leaves once without range validation or
+@@ -1284,6 +1534,9 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+     pub fn unmap_all_owned(&mut self) {
+         let table = self.table_of_mut(self.inner.root_paddr);
+         self.unmap_owned_table(table, 0);
++        for (_, (entry, size)) in core::mem::take(&mut self.inner.inaccessible) {
++            self.retire_mapping_reference(entry, size as usize);
++        }
+     }
+ 
+     fn unmap_owned_table(&mut self, table: &mut [PTE], level: usize) {
+@@ -1318,17 +1571,18 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         }
+     }
+ 
+-    /// Unmaps present leaves of `page_size` in a possibly sparse region.
++    /// Unmaps resident leaves of `page_size` in a possibly sparse region.
+     ///
+     /// Missing subtrees are skipped at their coverage boundary. Allocated leaf
+     /// tables are scanned in place, without restarting a root walk for each VA.
+-    /// No table is allocated or freed. Cleared leaves use the same deferred TLB
++    /// A cleared descriptor is checked for retained backing at its own base
++    /// address. No table is allocated or freed. Cleared leaves use the same deferred TLB
+     /// invalidation as [`unmap`](Self::unmap); backing frames must remain owned
+     /// until [`finish`](Self::finish) returns.
+     ///
+     /// Both `vaddr` and `size` must be aligned to `page_size`. An aligned empty
+     /// region at a valid address is a no-op. Nonempty regions must not overflow
+-    /// or cross the address range covered by one root table. Present leaves of
++    /// or cross the address range covered by one root table. Resident leaves of
+     /// a different size are rejected; huge mappings are never split or cleared
+     /// beyond the requested range.
+     ///
+@@ -1336,7 +1590,7 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+     ///
+     /// - [`PtError::NotAligned`] — address or size is not page-size aligned.
+     /// - [`PtError::InvalidAddress`] — invalid, overflowing or root-crossing range.
+-    /// - [`PtError::MappedToHugePage`] — a present leaf has a different size.
++    /// - [`PtError::MappedToHugePage`] — a resident leaf has a different size.
+     ///
+     /// Range validation precedes mutation. A leaf-size mismatch encountered
+     /// during traversal may leave an already-cleared prefix, whose pending TLB
+@@ -1384,8 +1638,24 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+             {
+                 self.sparse_entries_visited += 1;
+             }
+-            // Directory entries need not carry a leaf's present bit (LoongArch).
+-            if !entry.is_unused() {
++            if entry.is_unused() {
++                #[cfg(unittest)]
++                {
++                    self.sparse_inaccessible_probes +=
++                        usize::from(!self.inner.inaccessible.is_empty());
++                }
++                let base = start & !(span - 1);
++                if let Some(&(retained, size)) = self.inner.inaccessible.get(&base) {
++                    debug_assert_eq!(size as usize, span);
++                    if size != page_size {
++                        return Err(PtError::MappedToHugePage);
++                    }
++                    self.ensure_mutable_subtree(base.into())?;
++                    self.remove_inaccessible(base);
++                    self.retire_mapping_reference(retained, size as usize);
++                }
++            } else {
++                // Directory entries need not carry a leaf's present bit (LoongArch).
+                 // Reject borrowing before constructing any mutable child view.
+                 self.ensure_mutable_subtree(start.into())?;
+                 if shift == 12 || entry.is_huge() {
+@@ -1524,6 +1794,13 @@ impl<'a, M: PagingMetaData, PTE: PageTableEntry, H: PagingHandler> PageTableMut<
+         };
+         let start_idx = index_fn(start.into());
+         let end_idx = index_fn(start.into() + size - 1) + 1;
++        assert!(
++            self.inner
++                .inaccessible
++                .keys()
++                .all(|&address| { !(start_idx..end_idx).contains(&index_fn(address)) }),
++            "inaccessible mappings must be unmapped before borrowing a subtree"
++        );
+         assert!(
+             (start_idx..end_idx).all(|index| {
+                 self.inner.borrowed_entries.get(index)
+diff --git a/mm/page_table/ut-tests/table64.rs b/mm/page_table/ut-tests/table64.rs
+index 0babaf10aa7506bdb64b8d06979660add3eb7eb6..a4dfa6738fc130859b3b1970bde61596d6994a6e 100644
+--- a/mm/page_table/ut-tests/table64.rs
++++ b/mm/page_table/ut-tests/table64.rs
+@@ -2,12 +2,12 @@
+ // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+ // See LICENSES for license details.
+ 
+-#[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
+-use core::{ptr::NonNull, sync::atomic::AtomicBool};
+ use core::{
+     cell::UnsafeCell,
+     sync::atomic::{AtomicUsize, Ordering},
+ };
++#[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
++use core::{ptr::NonNull, sync::atomic::AtomicBool};
+ 
+ #[cfg(all(feature = "smp", not(target_arch = "aarch64")))]
+ use kcpu_id_map::KCpuMask;
+@@ -257,9 +257,7 @@ impl PagingHandler for TestHandler {
+ 
+ // Encode test-owned frames as low physical offsets, because real
+ // LoongArch PTEs mask off the guest kernel's high virtual-address bits.
+-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+ struct OffsetTestHandler;
+-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+ impl PagingHandler for OffsetTestHandler {
+     type MappingReference = core::convert::Infallible;
+ 
+@@ -313,6 +311,131 @@ fn vaddr(value: usize) -> VirtAddr {
+     VirtAddr::from(value)
+ }
+ 
++#[def_test]
++fn resident_user_bytes_counts_native_ram_leaves_by_size() {
++    let mut table =
++        PageTable64::<TestMeta, crate::ArchPageEntry, OffsetTestHandler>::try_new().unwrap();
++    assert_eq!(table.resident_user_bytes(), 0);
++    let user_ram = PagingFlags::READ | PagingFlags::USER;
++    let mut modify = table.modify();
++    for (address, size, flags) in [
++        (0x4000, PageSize::Size4K, user_ram),
++        (0x5000, PageSize::Size4K, user_ram),
++        (0x6000, PageSize::Size4K, PagingFlags::READ),
++        (0x8000, PageSize::Size4K, user_ram | PagingFlags::UNCACHED),
++        (0x20_0000, PageSize::Size2M, user_ram),
++        (0x40_0000, PageSize::Size2M, user_ram | PagingFlags::DEVICE),
++        (0x4000_0000, PageSize::Size1G, user_ram),
++    ] {
++        modify
++            .map_raw(vaddr(address), paddr(address), size, flags)
++            .unwrap();
++    }
++    drop(modify);
++    assert_eq!(
++        table.resident_user_bytes(),
++        (2 * PAGE_SIZE_4K + PageSize::Size2M as usize + PageSize::Size1G as usize) as u64
++    );
++}
++
++#[def_test]
++fn inaccessible_huge_ram_stays_resident_until_unmapped() {
++    let mut table =
++        PageTable64::<TestMeta, crate::ArchPageEntry, OffsetTestHandler>::try_new().unwrap();
++    let flags = PagingFlags::READ | PagingFlags::USER;
++    let size = PageSize::Size2M;
++    let start = vaddr(0x20_0000);
++    let physical = paddr(0x20_0000);
++    let mut edit = table.modify();
++    edit.map_raw(start, physical, size, flags).unwrap();
++    edit.retain_inaccessible_user_pages(start, size as usize)
++        .unwrap();
++    edit.protect_region(start, size as usize, PagingFlags::empty())
++        .unwrap();
++    assert!(edit.finish().had_pending());
++    assert_eq!(edit.query(start), Err(crate::PtError::NotMapped));
++    assert_eq!(edit.resident_user_bytes(), size as u64);
++    assert_eq!(
++        edit.map_raw(start + PAGE_SIZE_4K, physical, PageSize::Size4K, flags),
++        Err(crate::PtError::AlreadyMapped),
++    );
++    assert_eq!(
++        edit.unmap_sparse_region(start + PAGE_SIZE_4K, PAGE_SIZE_4K, PageSize::Size4K),
++        Err(crate::PtError::MappedToHugePage),
++    );
++
++    edit.protect_region(start, size as usize, flags).unwrap();
++    assert_eq!(edit.query(start).unwrap(), (physical, flags, size));
++    assert_eq!(edit.resident_user_bytes(), size as u64);
++    edit.protect_region(start, size as usize, PagingFlags::empty())
++        .unwrap();
++    edit.unmap_sparse_region(start, size as usize, size)
++        .unwrap();
++    assert_eq!(edit.resident_user_bytes(), 0);
++}
++
++#[def_test]
++fn sparse_unmap_only_probes_inaccessible_leaves_in_the_requested_range() {
++    let mut table =
++        PageTable64::<TestMeta, crate::ArchPageEntry, OffsetTestHandler>::try_new().unwrap();
++    let flags = PagingFlags::READ | PagingFlags::USER;
++    let one_page = PageSize::Size4K;
++    let local = vaddr(0x20_0000);
++    let remote = vaddr(0x80_0000);
++    let remote_len = 512 * PAGE_SIZE_4K;
++    {
++        let mut edit = table.modify();
++        edit.map_raw(local, paddr(0x20_0000), one_page, flags)
++            .unwrap();
++        edit.map_region_raw(
++            remote,
++            |addr| paddr(addr.as_usize()),
++            remote_len,
++            flags,
++            false,
++        )
++        .unwrap();
++        for (start, len) in [(local, PAGE_SIZE_4K), (remote, remote_len)] {
++            edit.retain_inaccessible_user_pages(start, len).unwrap();
++            edit.protect_region(start, len, PagingFlags::empty())
++                .unwrap();
++        }
++    }
++
++    let mut edit = table.modify();
++    edit.unmap_sparse_region(local, PAGE_SIZE_4K, one_page)
++        .unwrap();
++    assert_eq!(edit.sparse_inaccessible_probes, 1);
++    assert_eq!(edit.resident_user_bytes(), remote_len as u64);
++    edit.unmap_sparse_region(remote, remote_len, one_page)
++        .unwrap();
++    assert_eq!(edit.resident_user_bytes(), 0);
++    assert_eq!(edit.inaccessible.capacity(), 0);
++}
++
++#[cfg(feature = "copy-from")]
++#[def_test]
++fn resident_user_bytes_skips_kernel_and_borrowed_roots() {
++    let mut kernel = TestPageTable::try_new_kernel().unwrap();
++    let flags = PagingFlags::READ | PagingFlags::USER;
++    let borrowed_address = vaddr(1 << 39);
++    kernel
++        .modify()
++        .map_raw(borrowed_address, paddr(0x20_0000), PageSize::Size4K, flags)
++        .unwrap();
++    assert_eq!(kernel.resident_user_bytes(), 0);
++
++    let mut user = TestPageTable::try_new().unwrap();
++    let mut modify = user.modify();
++    modify.copy_from(&kernel, borrowed_address, PAGE_SIZE_4K);
++    modify
++        .map_raw(vaddr(0x4000), paddr(0x20_0000), PageSize::Size4K, flags)
++        .unwrap();
++    drop(modify);
++    assert!(user.query(borrowed_address).is_ok());
++    assert_eq!(user.resident_user_bytes(), PAGE_SIZE_4K as u64);
++}
++
+ #[def_test]
+ fn query_entry_returns_leaf_snapshot() {
+     let mut table = TestPageTable::try_new().expect("test page table");
+@@ -628,6 +751,7 @@ fn page_table_walks_skip_nonpresent_arm_huge_leaves() {
+             .map_raw(vaddr(0), paddr(0x4000_0000), size, PagingFlags::empty())
+             .unwrap();
+         assert_eq!(table.query(vaddr(0)), Err(crate::PtError::NotMapped));
++        assert_eq!(table.resident_user_bytes(), 0);
+         assert_eq!(
+             table.modify().unmap(vaddr(0)),
+             Err(crate::PtError::NotMapped)
+@@ -926,7 +1050,14 @@ fn sparse_unmap_supports_three_levels_and_high_addresses() {
+     assert_eq!(modify.sparse_entries_visited, 3);
+     assert!(modify.finish().had_pending());
+     assert_eq!(modify.query(vaddr(start)), Err(crate::PtError::NotMapped));
+-    modify.map_raw(vaddr(start), paddr(0x400_0000), PageSize::Size4K, PagingFlags::READ).unwrap();
++    modify
++        .map_raw(
++            vaddr(start),
++            paddr(0x400_0000),
++            PageSize::Size4K,
++            PagingFlags::READ,
++        )
++        .unwrap();
+     modify.finish();
+     modify.unmap_all_owned();
+     assert!(modify.finish().had_pending());
+@@ -1325,9 +1456,12 @@ fn protect_policy_visits_present_leaves_once_and_preserves_holes_and_huge_bounds
+     let mut table = TestPageTable::try_new().unwrap();
+     let mut edit = table.modify();
+     let rw = PagingFlags::READ | PagingFlags::WRITE;
+-    edit.map_raw(vaddr(0x4000), paddr(0x20_0000), PageSize::Size4K, rw).unwrap();
+-    edit.map_raw(vaddr(0x6000), paddr(0x30_0000), PageSize::Size4K, rw).unwrap();
+-    edit.map_raw(vaddr(0x20_0000), paddr(0x40_0000), PageSize::Size2M, rw).unwrap();
++    edit.map_raw(vaddr(0x4000), paddr(0x20_0000), PageSize::Size4K, rw)
++        .unwrap();
++    edit.map_raw(vaddr(0x6000), paddr(0x30_0000), PageSize::Size4K, rw)
++        .unwrap();
++    edit.map_raw(vaddr(0x20_0000), paddr(0x40_0000), PageSize::Size2M, rw)
++        .unwrap();
+     edit.finish();
+     let mut visited = [0; 2];
+     let mut count = 0;
+@@ -1343,7 +1477,8 @@ fn protect_policy_visits_present_leaves_once_and_preserves_holes_and_huge_bounds
+             assert_eq!(entry.paddr(), paddr(0x30_0000));
+             rw
+         }
+-    }).unwrap();
++    })
++    .unwrap();
+     assert_eq!(count, 2);
+     assert_eq!(visited, [0x4000, 0x6000]);
+     assert_eq!(edit.query(vaddr(0x4000)).unwrap().1, PagingFlags::READ);
+@@ -1355,7 +1490,8 @@ fn protect_policy_visits_present_leaves_once_and_preserves_holes_and_huge_bounds
+         assert_eq!(entry.paddr(), paddr(0x40_0000));
+         assert_eq!(entry.page_size(), PageSize::Size2M);
+         PagingFlags::READ
+-    }).unwrap();
++    })
++    .unwrap();
+     assert_eq!(huge_count, 1);
+     edit.finish();
+     assert_eq!(
+@@ -1366,7 +1502,8 @@ fn protect_policy_visits_present_leaves_once_and_preserves_holes_and_huge_bounds
+     );
+     assert!(!edit.finish().had_pending());
+     assert_eq!(edit.query(vaddr(0x20_0000)).unwrap().1, PagingFlags::READ);
+-    edit.protect_region_with(vaddr(0x4000), PAGE_SIZE_4K, |_, _| PagingFlags::empty()).unwrap();
++    edit.protect_region_with(vaddr(0x4000), PAGE_SIZE_4K, |_, _| PagingFlags::empty())
++        .unwrap();
+     assert!(edit.finish().had_pending());
+     assert_eq!(edit.query(vaddr(0x4000)), Err(crate::PtError::NotMapped));
+ }
+diff --git a/process/kprocess/docs/design.md b/process/kprocess/docs/design.md
+index df69963f76136db02f2121cf00ca53d5e0b60874..584e1e6c6f7f8d566c6976c217fe23bea7566ae6 100644
+--- a/process/kprocess/docs/design.md
++++ b/process/kprocess/docs/design.md
+@@ -341,10 +341,14 @@ retains init identity; orphan reparenting reserves an init relation slot.
+ blocked masks through one `ThreadSignalManager::masks()` call, then builds the
+ `stat` view. A caller that renders `status` uses
+ `sample_thread()` together with the stat snapshot so `SigPnd`, `ShdPnd` and
+-`SigBlk` are not independently sampled. `vsize` is `Some(sum of VMA lengths)`
+-when a live address space is attached and `None` when it is absent (`mm == NULL`
+-in Linux terms); `None` is not an error and is distinct from an empty address
+-space. `num_threads` uses the unreleased membership count, so an
++`SigBlk` are not independently sampled. `Process::memory_sizes()` samples VMA
++lengths and resident user RAM under the same mutex on one live MM. When the
++sample is absent (`mm == NULL` in Linux terms), `TaskStat` records absent
++`vsize` and `rss_bytes` and renders both positional memory fields as zero.
++The system-wide `/proc/stat` uses `TaskStat::from_thread_without_memory`
++to aggregate CPU fields and runnable state without locking or walking each
++thread's address space.
++`num_threads` uses the unreleased membership count, so an
+ exited-but-unreaped leader remains visible until reap. `exit_signal` is the
+ group leader's process-wide wait contract; every non-leader thread renders `-1`
+ because a `CLONE_THREAD` task does not notify a parent independently, matching
+diff --git a/process/kprocess/src/process/runtime_access.rs b/process/kprocess/src/process/runtime_access.rs
+index ea360063721b406a1d93f76393362ebe942aec94..a6211543ec21417f3b6c559e0182fbd53ef53947 100644
+--- a/process/kprocess/src/process/runtime_access.rs
++++ b/process/kprocess/src/process/runtime_access.rs
+@@ -538,6 +538,16 @@ impl Process {
+             .map(|aspace| aspace.lock().mapped_size())
+     }
+ 
++    /// Samples mapped virtual bytes and resident user bytes under one MM lock.
++    ///
++    /// Returns `None` when there is no live address space, such as after exit
++    /// has detached the process's MM owner.
++    pub fn memory_sizes(&self) -> Option<(u64, u64)> {
++        let aspace = self.address_space().ok()?;
++        let mm = aspace.lock();
++        Some((mm.mapped_size(), mm.resident_size()))
++    }
++
+     /// Returns the pinned address-space object for teardown-state observation.
+     /// This unittest-only observer does not retain active user mappings. Use a
+     /// weak reference when testing reclamation so the observer cannot mask it.
+diff --git a/process/kprocess/src/stat.rs b/process/kprocess/src/stat.rs
+index 9e052d995e7a7334f31893a513e0d2936c193bc8..982f8c84d1d5b538fb4df2e6cde8caf0da3af2a9 100644
+--- a/process/kprocess/src/stat.rs
++++ b/process/kprocess/src/stat.rs
+@@ -6,6 +6,7 @@ use alloc::{fmt, string::String, sync::Arc};
+ 
+ use ksignal::api::SignalMasks;
+ use ktask::{TaskInner, TaskState};
++use memaddr::PAGE_SIZE_4K;
+ 
+ use crate::{AsThread, PidNamespace, Process};
+ 
+@@ -81,12 +82,10 @@ pub struct TaskStat {
+     /// (`None` becomes `0`), while `/proc/[pid]/status` omits `VmSize` when it
+     /// is `None`, matching Linux's `if (mm)` guard.
+     pub vsize: Option<u64>,
+-    /// Resident set size in pages.
+-    ///
+-    /// X-Kernel has no resident-page accounting yet, so this positional field
+-    /// remains zero. It is a placeholder, not a measured value; `status` omits
+-    /// `VmRSS` for the same reason.
++    /// Resident user RAM in 4 KiB pages (field 24), or zero without a live MM.
+     pub rss: i64,
++    /// Resident user RAM in bytes, or `None` without a live MM.
++    pub rss_bytes: Option<u64>,
+     /// Soft limit for RSS.
+     pub rsslim: u64,
+     /// Address above which program text can run.
+@@ -159,6 +158,16 @@ impl TaskStat {
+         Self::sample_thread(task).0
+     }
+ 
++    /// Samples thread statistics for aggregate readers that do not use memory sizes.
++    ///
++    /// # Panics
++    ///
++    /// Panics when the task has no Thread runtime.
++    pub fn from_thread_without_memory(task: &TaskInner) -> Self {
++        let masks = task.as_thread().signal_manager().masks();
++        Self::from_thread_with_signal_masks(task, masks, None)
++    }
++
+     /// Projects the process-wide PID fields into `observer_ns`.
+     ///
+     /// Linux renders `/proc/<pid>/stat` fields 1, 4, 5 and 6 with
+@@ -202,11 +211,20 @@ impl TaskStat {
+     /// Panics when the task has no Thread runtime.
+     #[must_use]
+     pub fn sample_thread(task: &TaskInner) -> (Self, SignalMasks) {
+-        let masks = task.as_thread().signal_manager().masks();
+-        (Self::from_thread_with_signal_masks(task, masks), masks)
++        let thread = task.as_thread();
++        let masks = thread.signal_manager().masks();
++        let memory_sizes = thread.process().memory_sizes();
++        (
++            Self::from_thread_with_signal_masks(task, masks, memory_sizes),
++            masks,
++        )
+     }
+ 
+-    fn from_thread_with_signal_masks(task: &TaskInner, masks: SignalMasks) -> Self {
++    fn from_thread_with_signal_masks(
++        task: &TaskInner,
++        masks: SignalMasks,
++        memory_sizes: Option<(u64, u64)>,
++    ) -> Self {
+         let thread = task.as_thread();
+         let proc = thread.process();
+ 
+@@ -238,10 +256,8 @@ impl TaskStat {
+         // matching Linux's own truncation.
+         let starttime = starttime_ticks(task.start_time_ns());
+         let (sigignore, sigcatch) = thread.signal_manager().disposition_masks();
+-        // Keep "no address space" distinct from a mapped size of zero so
+-        // `status` can apply Linux's `if (mm)` rule; `stat` still renders the
+-        // positional field as zero.
+-        let vsize = proc.virtual_memory_size();
++        // `status` distinguishes a missing MM from a live MM with zero bytes.
++        let (vsize, rss_bytes) = memory_sizes.unzip();
+         // `clone(CLONE_THREAD)` tasks do not notify a parent individually and
+         // Linux marks their `exit_signal` as -1. The group leader keeps the
+         // process-wide wait contract, including a custom clone signal.
+@@ -265,6 +281,8 @@ impl TaskStat {
+             num_threads: proc.unreleased_thread_count() as u32,
+             starttime,
+             vsize,
++            rss: (rss_bytes.unwrap_or_default() / PAGE_SIZE_4K as u64) as i64,
++            rss_bytes,
+             signal: masks.private_pending().bits(),
+             blocked: masks.blocked().bits(),
+             sigignore: sigignore.bits(),
+@@ -303,6 +321,7 @@ impl fmt::Display for TaskStat {
+             starttime,
+             vsize,
+             rss,
++            rss_bytes: _,
+             rsslim,
+             start_code,
+             end_code,
+diff --git a/process/kprocess/ut-tests/stat.rs b/process/kprocess/ut-tests/stat.rs
+index ee9e6072111cf9605fafd7088c1c58dff91c5b76..623be09e2ff2331ade9f1eb98bfcd5e81e3c9522 100644
+--- a/process/kprocess/ut-tests/stat.rs
++++ b/process/kprocess/ut-tests/stat.rs
+@@ -40,6 +40,8 @@ fn test_taskstat_display_places_vsize_and_signal_masks_in_linux_fields() {
+         comm: "init".into(),
+         state: 'S',
+         vsize: Some(2_162_688),
++        rss: 3,
++        rss_bytes: Some(3 * 4096),
+         signal: 0x100,
+         blocked: 0x200,
+         sigignore: 0x400,
+@@ -52,7 +54,7 @@ fn test_taskstat_display_places_vsize_and_signal_masks_in_linux_fields() {
+         fields.next().unwrap();
+     }
+     assert_eq!(fields.next(), Some("2162688"));
+-    assert_eq!(fields.next(), Some("0"));
++    assert_eq!(fields.next(), Some("3"));
+     for _ in 0..6 {
+         fields.next().unwrap();
+     }
+@@ -89,7 +91,7 @@ fn test_taskstat_display_masks_obsolete_signal_fields_like_linux() {
+ }
+ 
+ #[def_test]
+-fn test_taskstat_display_prints_zero_vsize_without_address_space() {
++fn test_taskstat_display_prints_zero_memory_sizes_without_address_space() {
+     let stat = TaskStat {
+         pid: 7,
+         comm: "init".into(),
+@@ -105,6 +107,7 @@ fn test_taskstat_display_prints_zero_vsize_without_address_space() {
+         Some("0"),
+         "stat keeps the positional vsize field numeric when status omits VmSize"
+     );
++    assert_eq!(fields.next(), Some("0"));
+ }
+ 
+ #[def_test]
+@@ -135,6 +138,16 @@ fn test_taskstat_from_thread_reports_live_vma_total_and_tid() {
+     assert_eq!(stat.pid, thread.tid());
+     assert_eq!(stat.vsize, Some(expected));
+     assert_eq!(process.virtual_memory_size(), Some(expected));
++    assert_eq!(
++        stat.rss_bytes,
++        Some(stat.rss as u64 * memaddr::PAGE_SIZE_4K as u64)
++    );
++
++    let aggregate = TaskStat::from_thread_without_memory(&task);
++    assert_eq!(aggregate.pid, stat.pid);
++    assert_eq!(aggregate.state, stat.state);
++    assert_eq!(aggregate.vsize, None);
++    assert_eq!(aggregate.rss_bytes, None);
+ }
+ 
+ /// Restores the task name even if an assertion panics.

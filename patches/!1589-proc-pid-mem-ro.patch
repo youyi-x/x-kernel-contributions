@@ -1,0 +1,1797 @@
+diff --git a/core/ksyscall/docs/design.md b/core/ksyscall/docs/design.md
+index abbf90d5e15a9712dea650c613d8d4751e68a9cb..cf4a1ed4493b58e14667a4e6a5adece2910a926d 100644
+--- a/core/ksyscall/docs/design.md
++++ b/core/ksyscall/docs/design.md
+@@ -887,3 +887,14 @@ default-fatal ordinary signals remain pending until MM release. Only SIGKILL
+ ends the wait early; after unlinking, the caller commits the existing signal-exit
+ transition, preserving de-thread sibling termination semantics. No user signal
+ frame is built while the child can still use the parent's stack.
++
++## Vectored process memory reads
++
++The task syscall adapter resolves the PID in the caller's active namespace and
++holds the target's exec gate while acquiring and authorizing its live address
++space. The captured MM remains live for the transfer even if the target exits.
++The adapter walks both iovec streams in order and stages each chunk in a
++page-sized kernel buffer. Fault admission waits release the target's MM
++mutex and recheck the current mapping before resuming. The adapter releases
++the target's MM mutex before caller uaccess. A fault returns the bytes already
++delivered, or EFAULT if the transfer failed at its first byte.
+diff --git a/core/ksyscall/docs/security.md b/core/ksyscall/docs/security.md
+index b20f1a10c10d245966d7b08bddf69cef6b446aab..d59f67dd3f8bcb9de8ce802524e5b5549dab4ed2 100644
+--- a/core/ksyscall/docs/security.md
++++ b/core/ksyscall/docs/security.md
+@@ -515,3 +515,12 @@ the existing signal-exit transition before returning from clone. A sibling
+ may consume shared SIGKILL pending state, so cancellation must commit exit
+ instead of relying on a later pending-signal scan. The child retains its own
+ completion reference until release even if the parent exits first.
++
++## Cross-process memory reads
++
++Process memory reads require the existing ptrace ATTACH_REALCREDS check,
++including dumpability and capability rules. The exec gate binds authorization
++to the captured image during a credential-changing exec. The adapter checks
++both iovec counts and lengths before copying target data and uses bounded
++kernel staging. Source and destination accesses run under separate MM lock
++scopes, including when both sides name the same address space.
+diff --git a/core/ksyscall/src/dispatch.rs b/core/ksyscall/src/dispatch.rs
+index 2a1b8deab63a15acc73da6329c9e0326497dd60c..b73f7daa13d05f570d3dad6d09756e6b5d9ddadf 100644
+--- a/core/ksyscall/src/dispatch.rs
++++ b/core/ksyscall/src/dispatch.rs
+@@ -574,6 +574,14 @@ pub fn handle_syscall(
+         Sysno::fstatfs => sys_fstatfs(uctx.arg0() as _, uctx.arg1().into()),
+ 
+         // mm
++        Sysno::process_vm_readv => sys_process_vm_readv(
++            uctx.arg0() as _,
++            uctx.arg1().into(),
++            uctx.arg2() as _,
++            uctx.arg3().into(),
++            uctx.arg4() as _,
++            uctx.arg5(),
++        ),
+         Sysno::brk => sys_brk(uctx.arg0() as _),
+         Sysno::mmap => sys_mmap(
+             uctx.arg0(),
+diff --git a/core/ksyscall/src/task/mod.rs b/core/ksyscall/src/task/mod.rs
+index ab9b1f239ee531f78cbe62aca31299a35e0c8af4..015e9315a07a75001bdcc9a7e7b91e46ca933135 100644
+--- a/core/ksyscall/src/task/mod.rs
++++ b/core/ksyscall/src/task/mod.rs
+@@ -23,6 +23,7 @@ mod job;
+ mod limits;
+ mod namespace;
+ mod pidfd;
++mod process_vm;
+ mod restart;
+ mod rusage;
+ mod sched;
+@@ -40,6 +41,6 @@ unittest::path_mod_test!(
+ 
+ pub(crate) use self::{
+     clone::*, clone3::*, cpu_time::*, credentials::*, ctl::*, execve::*, exit::*, ids::*, job::*,
+-    limits::*, namespace::*, pidfd::*, restart::*, rusage::*, sched::*, seccomp::*, signal::*,
+-    thread::*, umask::*, wait::*,
++    limits::*, namespace::*, pidfd::*, process_vm::*, restart::*, rusage::*, sched::*, seccomp::*,
++    signal::*, thread::*, umask::*, wait::*,
+ };
+diff --git a/core/ksyscall/src/task/process_vm.rs b/core/ksyscall/src/task/process_vm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..24c3bf9145398cf426e1256a720d51ccdce1b6ac
+--- /dev/null
++++ b/core/ksyscall/src/task/process_vm.rs
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
++// See LICENSES for license details.
++
++//! Vectored reads from a live process address space.
++
++use alloc::{sync::Arc, vec::Vec};
++
++use kerrno::{KError, KResult};
++use kprocess::{AsThread, LiveAddressSpace, Process, ptrace::check_attach_real_creds_access};
++use memaddr::{PAGE_SIZE_4K, VirtAddr};
++use posix_types::{IoVec, UserConstPtr};
++
++const UIO_MAXIOV: isize = 1024;
++
++fn iov_len(iov: &[IoVec]) -> KResult<usize> {
++    let len = iov.iter().try_fold(0isize, |total, segment| {
++        if segment.iov_len < 0 {
++            return Err(KError::InvalidInput);
++        }
++        total
++            .checked_add(segment.iov_len)
++            .ok_or(KError::InvalidInput)
++    })?;
++    Ok(len as usize)
++}
++
++fn target_address_space(pid: i32) -> KResult<LiveAddressSpace> {
++    if pid <= 0 {
++        return Err(KError::NoSuchProcess);
++    }
++    let current = ktask::current();
++    let caller = current.as_thread();
++    let namespace = caller.process().active_pid_namespace();
++    let identity =
++        Process::pid_identity_in_namespace(pid as _, &namespace).ok_or(KError::NoSuchProcess)?;
++    let task = kprocess::scheduler::task_by_tid(identity.root_nr())?;
++    let target = task.try_as_thread().ok_or(KError::NoSuchProcess)?;
++    let process = target.process();
++
++    // Exec publishes the new MM before its credentials. Serialize the access
++    // check and MM acquisition with exec, then keep only the captured live MM.
++    let _exec = process
++        .acquire_exec_gate(&current, caller)
++        .ok_or(KError::NoSuchProcess)?;
++    if !Arc::ptr_eq(&identity, &target.task_number()) {
++        return Err(KError::NoSuchProcess);
++    }
++    let address_space = process.address_space()?;
++    check_attach_real_creds_access(caller, target)?;
++    Ok(address_space)
++}
++
++/// Copies the common prefix of the remote and local vector streams.
++///
++/// Empty streams complete with zero bytes. Invalid flags, vector counts or
++/// lengths yield EINVAL. If the target is missing or detached, returns ESRCH,
++/// and a failed attach permission check returns EPERM. Buffer faults after
++/// progress return the byte count, otherwise they yield EFAULT.
++pub(crate) fn sys_process_vm_readv(
++    pid: i32,
++    local_iov: UserConstPtr<IoVec>,
++    liovcnt: isize,
++    remote_iov: UserConstPtr<IoVec>,
++    riovcnt: isize,
++    flags: usize,
++) -> KResult<isize> {
++    if flags != 0 || !(0..=UIO_MAXIOV).contains(&liovcnt) || !(0..=UIO_MAXIOV).contains(&riovcnt) {
++        return Err(KError::InvalidInput);
++    }
++    let local_iov = IoVec::load_from_user(local_iov, liovcnt as usize)?;
++    if iov_len(&local_iov)? == 0 {
++        return Ok(0);
++    }
++    let remote_iov = IoVec::load_from_user(remote_iov, riovcnt as usize)?;
++    if iov_len(&remote_iov)? == 0 {
++        return Ok(0);
++    }
++
++    let address_space = target_address_space(pid)?;
++    copy_iov_prefix(&address_space, &local_iov, &remote_iov)
++}
++
++fn copy_iov_prefix(
++    address_space: &LiveAddressSpace,
++    local_iov: &[IoVec],
++    remote_iov: &[IoVec],
++) -> KResult<isize> {
++    let mut bounce = Vec::new();
++    bounce
++        .try_reserve_exact(PAGE_SIZE_4K)
++        .map_err(|_| KError::NoMemory)?;
++    bounce.resize(PAGE_SIZE_4K, 0);
++
++    let mut segments = local_iov.iter().filter(|segment| segment.iov_len != 0);
++    let mut local = segments.next();
++    let mut local_offset = 0;
++    let mut total = 0;
++    'transfer: for remote in remote_iov {
++        let mut remote_offset = 0;
++        while remote_offset < remote.iov_len as usize {
++            let Some(segment) = local else {
++                break 'transfer;
++            };
++            let Some(local_addr) = segment.iov_base.addr().checked_add(local_offset) else {
++                break 'transfer;
++            };
++            let Some(remote_addr) = remote.iov_base.addr().checked_add(remote_offset) else {
++                break 'transfer;
++            };
++            // Copy to at most one local page so an inaccessible following page
++            // cannot hide the progress on this page.
++            let count = (PAGE_SIZE_4K - local_addr % PAGE_SIZE_4K)
++                .min(segment.iov_len as usize - local_offset)
++                .min(remote.iov_len as usize - remote_offset);
++            let read = address_space
++                .read_user_prefix(VirtAddr::from_usize(remote_addr), &mut bounce[..count]);
++            // The MM guard is gone before uaccess can take the caller's MM lock.
++            let Ok(read) = read else {
++                break 'transfer;
++            };
++            if osvm::write_vm_bytes(local_addr as *mut u8, &bounce[..read]).is_err() {
++                break 'transfer;
++            }
++            total += read;
++            if read < count {
++                break 'transfer;
++            }
++            remote_offset += read;
++            local_offset += read;
++            if local_offset == segment.iov_len as usize {
++                local = segments.next();
++                local_offset = 0;
++            }
++        }
++    }
++    if total == 0 {
++        Err(KError::BadAddress)
++    } else {
++        Ok(total as isize)
++    }
++}
++
++unittest::path_mod_test!(tests, "../../ut-tests/task/process_vm.rs");
+diff --git a/core/ksyscall/ut-tests/task/process_vm.rs b/core/ksyscall/ut-tests/task/process_vm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..41333561e4e437283068e2b142c4b40f80497a6b
+--- /dev/null
++++ b/core/ksyscall/ut-tests/task/process_vm.rs
+@@ -0,0 +1,248 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
++// See LICENSES for license details.
++
++use alloc::{sync::Arc, vec, vec::Vec};
++use core::sync::atomic::{AtomicBool, Ordering};
++
++use khal::{
++    paging::{MappingFlags, PageSize},
++    uspace::UserContext,
++};
++use kprocess::{
++    ForkAddressSpace, ForkFdTable, ForkFs, ForkParent, ForkSignalActions, ProcessForkConfig,
++};
++use ktask::{PreparedTaskEntry, TaskInner, WaitQueue};
++use linux_sysno::Sysno;
++use memspace::VmRuntimeRef;
++use unittest::{assert_eq, def_test};
++use unittest_support::{TestUserArray, TestUserBuffer};
++
++use super::*;
++
++const SOURCE: usize = kaddr_layout::USER_HEAP_BASE - 8 * PAGE_SIZE_4K;
++const DESTINATION: usize = kaddr_layout::USER_HEAP_BASE - 4 * PAGE_SIZE_4K;
++
++fn iov(address: usize, len: usize) -> IoVec {
++    IoVec {
++        iov_base: address as *mut u8,
++        iov_len: len as isize,
++    }
++}
++
++fn readv<const L: usize, const R: usize>(
++    pid: i32,
++    local: [IoVec; L],
++    remote: [IoVec; R],
++) -> KResult<isize> {
++    let local = TestUserArray::from_array(local)?;
++    let remote = TestUserArray::from_array(remote)?;
++    sys_process_vm_readv(
++        pid,
++        local.as_user_ptr().cast_const().into(),
++        L as isize,
++        remote.as_user_ptr().cast_const().into(),
++        R as isize,
++        0,
++    )
++}
++
++fn map_pages(space: &LiveAddressSpace, address: usize, len: usize, populate: bool) -> KResult {
++    let start = VirtAddr::from_usize(address);
++    space.lock().map(
++        start,
++        len,
++        MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE,
++        populate,
++        VmRuntimeRef::new_anon_private(start, PageSize::Size4K),
++    )
++}
++
++#[def_test(user, serial)]
++fn process_vm_readv_dispatch_self_scattered_across_pages() {
++    let source = TestUserBuffer::new(3 * PAGE_SIZE_4K).unwrap();
++    let data: Vec<_> = (0..source.len()).map(|index| (index % 251) as u8).collect();
++    source.write_bytes(&data).unwrap();
++    let destination = TestUserBuffer::new(3 * PAGE_SIZE_4K).unwrap();
++    let source_base = source.as_user_ptr::<u8>().addr();
++    let dest_base = destination.as_user_ptr::<u8>().addr();
++    let local = TestUserArray::from_array([
++        iov(dest_base + 11, 3),
++        iov(usize::MAX, 0),
++        iov(dest_base + PAGE_SIZE_4K + 17, PAGE_SIZE_4K + 5),
++    ])
++    .unwrap();
++    let remote = TestUserArray::from_array([
++        iov(source_base + PAGE_SIZE_4K - 2, PAGE_SIZE_4K + 4),
++        iov(0, 0),
++        iov(source_base + 5, 4),
++    ])
++    .unwrap();
++
++    let mut regs = UserContext::new(0, 0x8000usize.into(), 0);
++    regs.set_sysno(Sysno::process_vm_readv.id() as usize);
++    regs.set_arg0(kprocess::current_user_pid() as usize);
++    regs.set_arg1(local.as_user_ptr().addr());
++    regs.set_arg2(local.len());
++    regs.set_arg3(remote.as_user_ptr().addr());
++    regs.set_arg4(remote.len());
++    regs.set_arg5(0);
++    assert_eq!(
++        crate::dispatch::handle_syscall(&mut regs, &kprocess::current_user_thread()),
++        kprocess::UserThreadRuntimeAction::Continue
++    );
++
++    assert_eq!(regs.retval(), PAGE_SIZE_4K + 8);
++    let output = destination.read_bytes(destination.len()).unwrap();
++    assert_eq!(&output[11..14], &data[PAGE_SIZE_4K - 2..PAGE_SIZE_4K + 1]);
++    let remaining = PAGE_SIZE_4K + 17;
++    assert_eq!(
++        &output[remaining..remaining + PAGE_SIZE_4K + 1],
++        &data[PAGE_SIZE_4K + 1..2 * PAGE_SIZE_4K + 2]
++    );
++    assert_eq!(
++        &output[remaining + PAGE_SIZE_4K + 1..remaining + PAGE_SIZE_4K + 5],
++        &data[5..9]
++    );
++    assert_eq!(output[14], 0);
++}
++
++#[def_test(user, serial)]
++fn process_vm_readv_cross_process_scattered_and_attach_permissions() {
++    let caller = kprocess::current_user_thread();
++    let original = caller.cred();
++    caller.commit_creds(kcred::Cred::new(1000, 1000));
++    let prepared = caller
++        .prepare_process_fork(ProcessForkConfig {
++            parent: ForkParent::Caller,
++            address_space: ForkAddressSpace::Private,
++            fs: ForkFs::Private,
++            signal_actions: ForkSignalActions::Private,
++            fd_table: ForkFdTable::Private,
++            namespace_flags: kns::NamespaceFlags::empty(),
++            exit_signal: Some(ksignal::Signo::SIGCHLD),
++            cgroup_target: None,
++        })
++        .unwrap();
++    let process = prepared.process().clone();
++    let pid = process.visible_pid() as i32;
++    process.set_dumpable(kprocess::DUMPABLE_USER).unwrap();
++    let space = process.address_space().unwrap();
++    let data = vec![0x6bu8; PAGE_SIZE_4K + 3];
++    map_pages(&space, SOURCE, 2 * PAGE_SIZE_4K, true).unwrap();
++    space
++        .lock()
++        .write((SOURCE + PAGE_SIZE_4K - 3).into(), &data)
++        .unwrap();
++    space.lock().write(SOURCE.into(), b"tail").unwrap();
++    drop(space);
++
++    let done = Arc::new((AtomicBool::new(false), WaitQueue::new()));
++    let child_done = done.clone();
++    let root = prepared.page_table_root();
++    let (thread, number) = prepared.into_parts();
++    let entry = PreparedTaskEntry::new_nowait(move || {
++        child_done
++            .1
++            .wait_until(|| child_done.0.load(Ordering::Acquire));
++        posix_process::do_exit(0, false);
++    })
++    .unwrap();
++    let mut task = TaskInner::new_user(entry, "process-vm-readv-target".into(), number, thread);
++    task.ctx_mut().set_page_table_root(root);
++    let child = kprocess::start_user_task(task);
++
++    let destination = TestUserBuffer::new(2 * PAGE_SIZE_4K).unwrap();
++    let dest_base = destination.as_user_ptr::<u8>().addr();
++    let local = [iov(dest_base + 1, 5), iov(dest_base + 13, PAGE_SIZE_4K + 2)];
++    let remote = [iov(SOURCE + PAGE_SIZE_4K - 3, data.len()), iov(SOURCE, 4)];
++    let authorized = readv(pid, local, remote);
++    let output = destination.read_bytes(destination.len()).unwrap();
++
++    process.set_dumpable(kprocess::DUMPABLE_DISABLED).unwrap();
++    let nondumpable = readv(pid, local, remote);
++    process.set_dumpable(kprocess::DUMPABLE_USER).unwrap();
++    caller.commit_creds(kcred::Cred::new(1001, 1000));
++    let cross_uid = readv(pid, local, remote);
++    caller.commit_creds((*original).clone());
++
++    done.0.store(true, Ordering::Release);
++    done.1.notify_one(false);
++    child.join();
++    kprocess::wait_reap::assert_reap_zombie_process(&process);
++
++    assert_eq!(authorized, Ok((data.len() + 4) as isize));
++    assert_eq!(&output[1..6], &data[..5]);
++    assert_eq!(&output[13..13 + data.len() - 5], &data[5..]);
++    assert_eq!(&output[13 + data.len() - 5..13 + data.len() - 1], b"tail");
++    assert_eq!(nondumpable, Err(KError::OperationNotPermitted));
++    assert_eq!(cross_uid, Err(KError::OperationNotPermitted));
++}
++
++#[def_test(user, serial)]
++fn process_vm_readv_lazy_and_partial_buffer_faults() {
++    let pid = kprocess::current_user_pid() as i32;
++    let space = kprocess::current_user_process().address_space().unwrap();
++    map_pages(&space, SOURCE, PAGE_SIZE_4K, false).unwrap();
++    map_pages(&space, DESTINATION, PAGE_SIZE_4K, false).unwrap();
++    let output = TestUserBuffer::new(8).unwrap();
++    output.write_bytes(b"unchange").unwrap();
++    let copy_to = [iov(output.as_user_ptr::<u8>().addr(), 8)];
++    let end = SOURCE + PAGE_SIZE_4K;
++    assert_eq!(readv(pid, copy_to, [iov(end - 3, 8)]), Ok(3));
++    let prefix = output.read_bytes(8).unwrap();
++    assert_eq!(prefix.as_slice(), b"\0\0\0hange");
++    assert_eq!(readv(pid, copy_to, [iov(end, 8)]), Err(KError::BadAddress));
++
++    space.lock().write(SOURCE.into(), b"abcdefgh").unwrap();
++    let dest_end = DESTINATION + PAGE_SIZE_4K;
++    assert_eq!(readv(pid, [iov(dest_end - 3, 8)], [iov(SOURCE, 8)]), Ok(3));
++    let mut transferred = [0; 3];
++    space
++        .lock()
++        .read((dest_end - 3).into(), &mut transferred)
++        .unwrap();
++    assert_eq!(&transferred, b"abc");
++    assert_eq!(
++        readv(pid, [iov(dest_end, 8)], [iov(SOURCE, 8)]),
++        Err(KError::BadAddress)
++    );
++}
++
++#[def_test(user, serial)]
++fn process_vm_readv_rejects_invalid_args_and_unavailable_targets() {
++    let null = UserConstPtr::default();
++    for (local, remote, flags) in [
++        (1, 1, usize::MAX),
++        (1025, 1, 0),
++        (1, 1025, 0),
++        (-1, 1, 0),
++        (1, -1, 0),
++    ] {
++        assert_eq!(
++            sys_process_vm_readv(-1, null, local, null, remote, flags),
++            Err(KError::InvalidInput)
++        );
++    }
++    assert_eq!(sys_process_vm_readv(-1, null, 0, null, 0, 0), Ok(0));
++
++    let buffer = [iov(SOURCE, 1)];
++    let zombie = kprocess::publish_test_zombie(1_960).unwrap();
++    let pid = zombie.visible_pid() as i32;
++    let exited = readv(pid, buffer, buffer);
++    kprocess::wait_reap::assert_reap_zombie_process(&zombie);
++    assert_eq!(exited, Err(KError::NoSuchProcess));
++    assert_eq!(readv(pid, buffer, buffer), Err(KError::NoSuchProcess));
++    assert_eq!(readv(0, buffer, buffer), Err(KError::NoSuchProcess));
++
++    let invalid_length = [IoVec {
++        iov_len: -1,
++        ..buffer[0]
++    }];
++    let overflow = [iov(SOURCE, isize::MAX as usize), buffer[0]];
++    assert_eq!(
++        readv(pid, invalid_length, buffer),
++        Err(KError::InvalidInput)
++    );
++    assert_eq!(readv(pid, buffer, overflow), Err(KError::InvalidInput));
++}
+diff --git a/fs/filesystems/procfs/docs/design.md b/fs/filesystems/procfs/docs/design.md
+index fab5ec267cc15be09c3f24a680d019aa11fa2d0b..5984e2406ca9a7936c4d0f6ab2ac8463e9781023 100644
+--- a/fs/filesystems/procfs/docs/design.md
++++ b/fs/filesystems/procfs/docs/design.md
+@@ -318,6 +318,25 @@ a count of visible pts entries. Each read samples the provider without retaining
+ a PTY resource. Unlike Linux's writable `pty/max`, this interface reports a fixed
+ limit of 16 pairs and does not support runtime resizing.
+ 
++### Process memory
++
++`/proc/<pid>/mem` and `/proc/<pid>/task/<tid>/mem` expose readable user
++mappings through mode `0400`. The VFS applies its ordinary open permissions.
++A data open captures the target process's active MM and runs the ptrace
++`PTRACE_MODE_ATTACH_FSCREDS` check. If the target has no inspectable MM, the
++open returns `ESRCH`. The open file holds a structural MM reference and a
++weak process reference, so exit can still release the user mappings.
++
++Each read uses its offset as the target virtual address. Procfs acquires an
++active MM user only if the captured MM still matches the inspectable binding.
++`LiveAddressSpace::read_user_prefix` copies into the page-sized VFS kernel
++buffer and releases the MM mutex while waiting for a retryable page fault.
++Procfs drops the active user and checks the binding again before the VFS
++copies bytes to the caller. Empty reads and retired images return EOF. An
++inaccessible start returns `EIO`, and a read that reaches a hole after
++copying bytes returns the bytes already copied. Write and truncate opens
++are rejected.
++
+ ### fdinfo and inotify controls
+ 
+ `/proc/<pid>/fdinfo/<fd>` and `/proc/<pid>/task/<tid>/fdinfo/<fd>` render the
+diff --git a/fs/filesystems/procfs/docs/security.md b/fs/filesystems/procfs/docs/security.md
+index 1213a13baff743dc67ca58ec2d20be3bb8e31427..daaa73b900cfb5bdcb3f75e7c19b1ed9ce213248 100644
+--- a/fs/filesystems/procfs/docs/security.md
++++ b/fs/filesystems/procfs/docs/security.md
+@@ -262,6 +262,22 @@ interleave with the count scan. The returned value cannot authorize access,
+ prevent clone/exit, or guarantee that a later task operation sees the same set.
+ Existing visibility, credential, and maps-lifetime rules remain independent.
+ 
++## Process Memory Boundary
++
++A data open of either task memory path requires VFS access and
++`kprocess::ptrace::check_attach_fs_creds_access`. A failed attach check returns
++`EACCES`. The permission decision belongs to the open file description.
++A subsequent credential or dumpability change leaves that description bound
++to its original MM. The node uses mode `0400` and rejects writes.
++
++The MM reference preserves object identity while allowing exit to clear the
++mappings. Reads verify the active binding before and after filling each
++kernel buffer. An exit or exec discards the buffer if the binding changed
++during that read. A replacement MM becomes inspectable only after its exec
++credentials are published, and an existing descriptor never changes MM.
++The shared MM reader bounds the read to readable user RAM, and the VFS
++copies to the caller after the MM lock is released.
++
+ ## Thread Safety
+ 
+ Status credential columns describe the retained target thread, using one
+diff --git a/fs/filesystems/procfs/src/task_nodes/root.rs b/fs/filesystems/procfs/src/task_nodes/root.rs
+index a614bce2fda37358c8f3317a3227c2894aa64ad3..5d3e19c97a65c6284abc22c25c57971406d92c42 100644
+--- a/fs/filesystems/procfs/src/task_nodes/root.rs
++++ b/fs/filesystems/procfs/src/task_nodes/root.rs
+@@ -20,18 +20,21 @@ use kfd_objects::inotify::Inotify;
+ use khal::paging::MappingFlags;
+ use kidentity::PidNamespace;
+ use kprocess::{AsThread, LiveAddressSpace, PidFd, Process, TaskStat, procfs};
++use ksync::Mutex;
+ use ktask::{KCpuMask, KtaskRef, WeakKtaskRef, current};
+ use ktime_types::SystemTime;
+ #[cfg(feature = "tee")]
+ use kvfs::DirMapping;
+ use kvfs::{
+-    CommandFile, Dentry, DeviceId, FileOperations, GetattrQueryFlags, GetattrRequestMask,
++    CommandFile, Dentry, DeviceId, FMode, FileOperations, GetattrQueryFlags, GetattrRequestMask,
+     InodeOperations, InodeSymlinkOperations, LookupFlags, LookupIntent, MagicLinkOps, Metadata,
+     MetadataUpdate, MountIdmap, NodeFlags, NodePermission, NodeType, Path, ResolvedObject,
+     SeqFileInode, SeqIterator, SimpleDir, SimpleDirLookup, SimpleDirOps, SimpleFile,
+     SimpleFileOperation, SimpleFs, SimpleFsNode, Umode, VfsError, VfsFile, VfsFileBuilder,
+     VfsInode, VfsInodeInit, VfsResult,
+ };
++use memaddr::VirtAddr;
++use memspace::MmSpace;
+ 
+ #[cfg(feature = "tee")]
+ use super::tee;
+@@ -59,6 +62,91 @@ fn procfs_inode_owner(task: &WeakKtaskRef) -> (u32, u32) {
+     })
+ }
+ 
++struct ProcMemFile {
++    task: WeakKtaskRef,
++}
++
++struct OpenProcMem {
++    process: Weak<Process>,
++    address_space: Arc<Mutex<MmSpace>>,
++}
++
++impl ProcMemFile {
++    fn materialize(lookup: SimpleDirLookup<'_>, fs: Arc<SimpleFs>, task: WeakKtaskRef) -> Dentry {
++        let (uid, gid) = procfs_inode_owner(&task);
++        let node = Arc::new(SimpleFsNode::new_with_owner(
++            fs,
++            NodeType::RegularFile,
++            NodePermission::OWNER_READ,
++            uid,
++            gid,
++        ));
++        let init = node.inode_init();
++        let inode = VfsInode::new_file_with_operations(
++            node.clone(),
++            node,
++            Arc::new(Self { task }),
++            NodeFlags::NON_CACHEABLE | NodeFlags::IMMUTABLE,
++            init,
++        );
++        lookup.file_from_inode("mem", inode)
++    }
++}
++
++impl FileOperations for ProcMemFile {
++    fn open(self: Arc<Self>, _inode: &VfsInode, file: &mut VfsFileBuilder) -> VfsResult<()> {
++        if file.mode().contains(FMode::WRITE) {
++            return Err(VfsError::PermissionDenied);
++        }
++        let caller = current();
++        let caller = caller.try_as_thread().ok_or(VfsError::PermissionDenied)?;
++        let task = upgrade_task(&self.task)?;
++        let target = task.as_thread();
++        let process = target.process();
++        let address_space = process
++            .ptrace_address_space()
++            .ok_or(VfsError::NoSuchProcess)?;
++        kprocess::ptrace::check_attach_fs_creds_access(caller, target)
++            .map_err(|_| VfsError::PermissionDenied)?;
++        file.set_private_data(Arc::new(OpenProcMem {
++            process: Arc::downgrade(process),
++            address_space,
++        }));
++        Ok(())
++    }
++
++    fn supports_read(&self) -> bool {
++        true
++    }
++
++    fn read(&self, file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
++        if buf.is_empty() {
++            return Ok(0);
++        }
++        let opened = file
++            .private_data_get::<OpenProcMem>()
++            .ok_or(VfsError::BadFileDescriptor)?;
++        let Some(process) = opened.process.upgrade() else {
++            return Ok(0);
++        };
++        let Some(address_space) = process.ptrace_live_address_space(&opened.address_space) else {
++            return Ok(0);
++        };
++        let address = VirtAddr::from_usize(usize::try_from(offset).map_err(|_| VfsError::Io)?);
++        let result = address_space.read_user_prefix(address, buf);
++        drop(address_space);
++        // Exit or exec could have retired the image while a fault was waiting.
++        // Discard the kernel buffer in that case before VFS copies to userspace.
++        if !process
++            .ptrace_address_space()
++            .is_some_and(|active| Arc::ptr_eq(&active, &opened.address_space))
++        {
++            return Ok(0);
++        }
++        result.map_err(|_| VfsError::Io)
++    }
++}
++
+ struct ProcessTaskDir {
+     fs: Arc<SimpleFs>,
+     process: Weak<Process>,
+@@ -1556,6 +1644,7 @@ impl SimpleDirOps for ThreadDir {
+                 "oom_score_adj",
+                 "task",
+                 "maps",
++                "mem",
+                 "mounts",
+                 "mountinfo",
+                 "mountstats",
+@@ -1662,6 +1751,7 @@ impl SimpleDirOps for ThreadDir {
+                     ),
+                 ))
+             }
++            "mem" => Ok(ProcMemFile::materialize(lookup, fs, task_weak)),
+             "maps" => lookup.file(
+                 name,
+                 SeqFileInode::new_regular(fs.clone(), {
+diff --git a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+index caffa60180c60356466b90ede996c2d082929416..d53820afdf7d9cd49a36efb229d348246ae95bde 100644
+--- a/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
++++ b/fs/filesystems/procfs/ut-tests/task_nodes_root.rs
+@@ -7,14 +7,14 @@ use alloc::{sync::Arc, vec::Vec};
+ use khal::paging::MappingFlags;
+ use kprocess::{AsThread, TaskStat};
+ use ktask::KCpuMask;
+-use kvfs::SeqIterator;
+-use unittest::{assert, assert_eq, def_test};
++use kvfs::{NodePermission, OpenFlags, Path, SeqIterator, VfsError, VfsFile, VfsResult};
++use memaddr::{PAGE_SIZE_4K, VirtAddr};
++use unittest::{TestResult, assert, assert_eq, def_test};
+ 
+ use super::{
+     MapsEntry, PROC_MAPS_ADDR_WIDTH, PROC_MAPS_PATH_COLUMN, ProcNsKind, TaskStatus,
+-    format_oom_score_adj, format_task_status, maps_permissions,
+-    namespace_identity, parse_oom_score_adj_input, render_maps_line, special_mapping_name,
+-    task_namespace_inode,
++    format_oom_score_adj, format_task_status, maps_permissions, namespace_identity,
++    parse_oom_score_adj_input, render_maps_line, special_mapping_name, task_namespace_inode,
+ };
+ 
+ fn task_directory_path(process: alloc::sync::Weak<kprocess::Process>) -> kvfs::Path {
+@@ -332,6 +332,14 @@ fn status_credential_target(
+     cred: kcred::Cred,
+     is_sibling: bool,
+ ) -> kvfs::VfsResult<kprocess::PublishedUserTask> {
++    credential_target(cred, is_sibling, kprocess::ForkAddressSpace::Shared)
++}
++
++fn credential_target(
++    cred: kcred::Cred,
++    is_sibling: bool,
++    address_space: kprocess::ForkAddressSpace,
++) -> VfsResult<kprocess::PublishedUserTask> {
+     let prepared = {
+         let _restore = ScopedStatusReaderCred::install(cred);
+         let reader = kprocess::current_user_thread();
+@@ -340,7 +348,7 @@ fn status_credential_target(
+         } else {
+             reader.prepare_process_fork(kprocess::ProcessForkConfig {
+                 parent: kprocess::ForkParent::Caller,
+-                address_space: kprocess::ForkAddressSpace::Shared,
++                address_space,
+                 fs: kprocess::ForkFs::Shared,
+                 signal_actions: kprocess::ForkSignalActions::Shared,
+                 fd_table: kprocess::ForkFdTable::Shared,
+@@ -353,7 +361,7 @@ fn status_credential_target(
+     let (thread, identity) = prepared.into_parts();
+     kprocess::publish_user_task(ktask::TaskInner::new_user(
+         ktask::PreparedTaskEntry::new_nowait(|| {}).expect("test entry preparation"),
+-        alloc::string::String::from("procfs-status-credential-target"),
++        alloc::string::String::from("procfs-credential-target"),
+         identity,
+         thread,
+     ))
+@@ -614,6 +622,230 @@ fn test_status_retained_target_preserves_credentials_after_abort() {
+     ));
+ }
+ 
++const MEM_TEST_BASE: usize = super::USER_HEAP_BASE;
++const MEM_TEST_BOUNDARY: u64 = (MEM_TEST_BASE + PAGE_SIZE_4K) as u64;
++
++fn map_mem_test_pages(process: &kprocess::Process, first_byte: u8) {
++    let space = process.address_space().unwrap();
++    let mut space = space.lock();
++    let start = VirtAddr::from_usize(MEM_TEST_BASE);
++    space
++        .map(
++            start,
++            2 * PAGE_SIZE_4K,
++            MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE,
++            true,
++            memspace::VmRuntimeRef::new_anon_private(start, khal::paging::PageSize::Size4K),
++        )
++        .unwrap();
++    space
++        .write(start, &alloc::vec![first_byte; PAGE_SIZE_4K])
++        .unwrap();
++    space
++        .write(
++            start + PAGE_SIZE_4K,
++            &alloc::vec![first_byte + 1; PAGE_SIZE_4K],
++        )
++        .unwrap();
++}
++
++fn mem_test_target() -> kprocess::PublishedUserTask {
++    credential_target(
++        kcred::Cred::new(1000, 100),
++        false,
++        kprocess::ForkAddressSpace::Private,
++    )
++    .unwrap()
++}
++
++fn open_mem(root: &Path, name: &str, flags: OpenFlags) -> VfsResult<Arc<VfsFile>> {
++    kvfs::Filename::new(name).open_with_flags_at(
++        root,
++        root,
++        flags.bits(),
++        NodePermission::empty(),
++        NodePermission::empty(),
++        kprocess::current_cred(),
++    )
++}
++
++fn check_mem_cross_page_reads(file: &VfsFile, first_byte: u8) -> TestResult {
++    let mut offset = MEM_TEST_BOUNDARY - 2;
++    let mut bytes = alloc::vec![0; PAGE_SIZE_4K + 2];
++    assert_eq!(
++        file.read_from(&mut bytes, &mut offset),
++        Ok(PAGE_SIZE_4K + 2)
++    );
++    assert_eq!(offset, MEM_TEST_BOUNDARY + PAGE_SIZE_4K as u64);
++    assert_eq!(file.position(), 0);
++    assert_eq!(bytes[..2], [first_byte; 2]);
++    assert!(bytes[2..].iter().all(|byte| *byte == first_byte + 1));
++
++    assert_eq!(
++        file.llseek((MEM_TEST_BOUNDARY - 2) as i64, 0),
++        Ok(MEM_TEST_BOUNDARY - 2)
++    );
++    let mut bytes = [0; 4];
++    assert_eq!(file.read(&mut bytes), Ok(4));
++    assert_eq!(
++        bytes,
++        [first_byte, first_byte, first_byte + 1, first_byte + 1]
++    );
++    assert_eq!(file.position(), MEM_TEST_BOUNDARY + 2);
++    TestResult::Ok
++}
++
++#[def_test(user, serial)]
++fn proc_mem_self_reads_and_stops_at_unmapped_hole() {
++    let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(1000, 100));
++    let task = ktask::current();
++    let target = task.as_thread();
++    let pid = target.process().pid();
++    let tid = target.tid();
++    let root = status_test_root();
++    map_mem_test_pages(target.process(), 0x31);
++    let file = open_mem(&root, "/self/mem", OpenFlags::empty()).unwrap();
++    assert_eq!(
++        file.inode().metadata().mode.permission().bits(),
++        NodePermission::OWNER_READ.bits()
++    );
++    assert_eq!(check_mem_cross_page_reads(&file, 0x31), TestResult::Ok);
++    let thread_file = open_mem(
++        &root,
++        &alloc::format!("/{pid}/task/{tid}/mem"),
++        OpenFlags::empty(),
++    )
++    .unwrap();
++    assert_eq!(
++        check_mem_cross_page_reads(&thread_file, 0x31),
++        TestResult::Ok
++    );
++
++    let hole = MEM_TEST_BOUNDARY + PAGE_SIZE_4K as u64;
++    let mut offset = hole - 2;
++    let mut bytes = [0x55; 4];
++    assert_eq!(file.read_from(&mut bytes, &mut offset), Ok(2));
++    assert_eq!(bytes, [0x32, 0x32, 0x55, 0x55]);
++    assert_eq!(offset, hole);
++    assert_eq!(file.read_from(&mut bytes, &mut offset), Err(VfsError::Io));
++    assert_eq!(file.read_from(&mut [], &mut offset), Ok(0));
++    assert_eq!(
++        file.read_from(&mut bytes, &mut (1 << 63)),
++        Err(VfsError::Io)
++    );
++}
++
++#[def_test(user, serial)]
++fn proc_mem_authorized_cross_process_reads_use_open_time_check() {
++    let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(1000, 100));
++    let target = mem_test_target();
++    let process = target.task().as_thread().process();
++    process.set_dumpable(kprocess::DUMPABLE_USER).unwrap();
++    map_mem_test_pages(process, 0x61);
++    let root = status_test_root();
++    let name = alloc::format!("/{}/mem", process.pid());
++    let file = open_mem(&root, &name, OpenFlags::empty()).unwrap();
++    assert_eq!(check_mem_cross_page_reads(&file, 0x61), TestResult::Ok);
++
++    process.set_dumpable(kprocess::DUMPABLE_DISABLED).unwrap();
++    assert!(matches!(
++        open_mem(&root, &name, OpenFlags::empty()),
++        Err(VfsError::PermissionDenied)
++    ));
++    let mut byte = [0];
++    assert_eq!(
++        file.read_from(&mut byte, &mut (MEM_TEST_BASE as u64)),
++        Ok(1)
++    );
++    assert_eq!(byte, [0x61]);
++}
++
++#[def_test(user, serial)]
++fn proc_mem_rejects_write_opens_and_writes() {
++    let root = status_test_root();
++    for flags in [
++        OpenFlags::WRITE_ONLY,
++        OpenFlags::READ_WRITE,
++        OpenFlags::TRUNCATE,
++    ] {
++        assert!(matches!(
++            open_mem(&root, "/self/mem", flags),
++            Err(VfsError::PermissionDenied | VfsError::OperationNotPermitted)
++        ));
++    }
++    let file = open_mem(&root, "/self/mem", OpenFlags::empty()).unwrap();
++    assert_eq!(file.write(b"x"), Err(VfsError::BadFileDescriptor));
++}
++
++#[def_test(user, serial)]
++fn proc_mem_returns_eof_after_target_mm_exit() {
++    let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(1000, 100));
++    let target = mem_test_target();
++    let process = target.task().as_thread().process().clone();
++    process.set_dumpable(kprocess::DUMPABLE_USER).unwrap();
++    map_mem_test_pages(&process, 0x71);
++    let root = status_test_root();
++    let name = alloc::format!("/{}/mem", process.pid());
++    let file = open_mem(&root, &name, OpenFlags::empty()).unwrap();
++    let mut bytes = [0; 4];
++    let mut offset = MEM_TEST_BOUNDARY;
++    assert_eq!(file.read_from(&mut bytes, &mut offset), Ok(4));
++    offset = MEM_TEST_BOUNDARY;
++
++    assert_eq!(process.exit_mm(), Ok(true));
++    assert_eq!(file.read_from(&mut bytes, &mut offset), Ok(0));
++    assert_eq!(offset, MEM_TEST_BOUNDARY);
++    assert_eq!(bytes, [0x72; 4]);
++    assert!(matches!(
++        open_mem(&root, &name, OpenFlags::empty()),
++        Err(VfsError::NoSuchProcess)
++    ));
++    target.abort();
++    drop(process);
++    assert_eq!(file.read_from(&mut bytes, &mut offset), Ok(0));
++}
++
++#[def_test(user, serial)]
++fn proc_mem_keeps_old_file_at_eof_after_exec_mm_switch() {
++    let current = kprocess::current_user_thread();
++    let process = current.process();
++    let root = status_test_root();
++    map_mem_test_pages(process, 0x41);
++    let old_file = open_mem(&root, "/self/mem", OpenFlags::empty()).unwrap();
++    let old_image = process.address_space().unwrap();
++    let replacement = memspace::MmSpace::new_user_empty().unwrap();
++    // SAFETY: the fixture runs only this kernel test closure and exits without
++    // resuming user context. The empty replacement retains its kernel mappings.
++    // No saved context or user-copy window spans the switch.
++    unsafe { kprocess::replace_current_address_space(replacement, false) }.unwrap();
++    current.reset_user_state_after_exec();
++    map_mem_test_pages(process, 0x51);
++    assert!(matches!(
++        open_mem(&root, "/self/mem", OpenFlags::empty()),
++        Err(VfsError::NoSuchProcess)
++    ));
++    let mut bytes = [0; 4];
++    let mut offset = MEM_TEST_BOUNDARY;
++    assert_eq!(old_file.read_from(&mut bytes, &mut offset), Ok(0));
++    assert_eq!(offset, MEM_TEST_BOUNDARY);
++    assert_eq!(bytes, [0; 4]);
++
++    current.commit_exec_creds(current.prepare_creds(), true);
++    let new_file = open_mem(&root, "/self/mem", OpenFlags::empty()).unwrap();
++    assert_eq!(new_file.read_from(&mut bytes, &mut offset), Ok(4));
++    offset = MEM_TEST_BOUNDARY;
++    assert_eq!(bytes, [0x52; 4]);
++    assert_eq!(old_file.read_from(&mut bytes, &mut offset), Ok(0));
++    assert_eq!(offset, MEM_TEST_BOUNDARY);
++    assert_eq!(bytes, [0x52; 4]);
++    // Even a still-live old image must be inaccessible through the stale descriptor.
++    assert_eq!(
++        old_image.read_user_prefix((MEM_TEST_BOUNDARY as usize).into(), &mut bytes),
++        Ok(4)
++    );
++    assert_eq!(bytes, [0x42; 4]);
++}
++
+ #[def_test]
+ fn test_format_oom_score_adj_appends_newline() {
+     assert_eq!(format_oom_score_adj(200), b"200\n");
+diff --git a/mm/memspace/docs/design.md b/mm/memspace/docs/design.md
+index ad7f2608704d8ad66f306299fb8f26d4bd242384..507d888cab3ce2b273c3256ac595ae64692a0772 100644
+--- a/mm/memspace/docs/design.md
++++ b/mm/memspace/docs/design.md
+@@ -665,3 +665,12 @@ spans backend admission, PTE changes, synchronous `finish`, and VMA publication.
+ Backend errors may leave an updated prefix; VMA flags change only after the
+ backend succeeds. File runtimes release content tokens only for cleared leaves,
+ including when a later leaf fails.
++
++## Readable user-memory prefixes
++
++`MmUserHandle::read_user_prefix` walks the VMA and page-table entries under
++MM serialization and attempts to resolve an absent readable page through the
++normal read fault path. If fault admission requires waiting, it retains the
++backing runtime and releases the MM mutex. It then rechecks the VMA and PTE at
++the first uncopied byte. The byte count stops at the first hole, protection
++boundary or non-retryable fault. Callers can copy one bounded prefix at a time.
+diff --git a/mm/memspace/docs/security.md b/mm/memspace/docs/security.md
+index dd4be145685b83dbc3d069c3d6bbf21083fe22b1..d3345488a611a4d5cfaca170fa0dcac03ecfffc7 100644
+--- a/mm/memspace/docs/security.md
++++ b/mm/memspace/docs/security.md
+@@ -420,3 +420,15 @@ only its object lifetime after mapping teardown and release it normally. Page-ta
+ corruption is outside the valid-descriptor contract; loss of TLB acknowledgement
+ can still block completion indefinitely. Neither condition authorizes reporting
+ normal exit completion while abandoning a new MM reference.
++
++## Reading user memory from a captured address space
++
++The read path bounds its scan to the address-space window and requires user
++read access in both the VMA and the present page-table entry. Device and
++uncached mappings are excluded before physical memory is accessed. The MM
++mutex protects mapping and backing lifetimes during the direct-map copy.
++The active MM user survives a fault admission wait. The wait retains only
++the backing runtime and releases the MM mutex. No VMA, leaf or direct-map
++pointer from the prior attempt is used after that wait. Both user-read
++permission checks are repeated before touching the next bytes. Callers
++enforce process access policy before invoking this primitive.
+diff --git a/mm/memspace/src/aspace.rs b/mm/memspace/src/aspace.rs
+index fc62718371184587bb3f60e497e75ad154daa482..99bddf3be879da8a6456b4a4f311054790428ba0 100644
+--- a/mm/memspace/src/aspace.rs
++++ b/mm/memspace/src/aspace.rs
+@@ -1533,6 +1533,65 @@ impl MmSpace {
+         })
+     }
+ 
++    /// Copies a readable prefix under MM serialization.
++    ///
++    /// Returns the copied byte count and the runtime to wait on when fault
++    /// admission is temporarily unavailable. Only the runtime is retained
++    /// across a wait; the next attempt must recheck the VMA and PTE.
++    pub(crate) fn read_user_prefix_locked(
++        &mut self,
++        start: VirtAddr,
++        dst: &mut [u8],
++    ) -> (usize, Option<VmRuntimeRef>) {
++        if dst.is_empty() || !self.contains_range(start, 1) {
++            return (0, None);
++        }
++
++        self.drain_pending_invalidations();
++        let len = dst.len().min(self.range.end - start);
++        let required = MappingFlags::USER | MappingFlags::READ;
++        let excluded = MappingFlags::DEVICE | MappingFlags::UNCACHED;
++        let mut copied = 0;
++        while copied < len {
++            let address = start + copied;
++            let Some(vma) = self.find_vma(address) else {
++                break;
++            };
++            if !vma.flags().contains(required) || vma.flags().intersects(excluded) {
++                break;
++            }
++            let count = (PAGE_SIZE_4K - address.align_offset_4k())
++                .min(vma.end() - address)
++                .min(len - copied);
++
++            let mapping = match self.pgtbl.query(address) {
++                Err(PagingError::NotMapped) => match self.handle_page_fault(address, required) {
++                    PageFaultOutcome::Resolved => self.pgtbl.query(address),
++                    PageFaultOutcome::Retry => {
++                        return (copied, self.fault_retry_runtime(address));
++                    }
++                    _ => break,
++                },
++                mapping => mapping,
++            };
++            let Ok((paddr, flags, _)) = mapping else {
++                break;
++            };
++            if !flags.contains(required) || flags.intersects(excluded) {
++                break;
++            }
++
++            let out = &mut dst[copied..copied + count];
++            // SAFETY: the checked VMA and PTE cover these bytes in a readable
++            // user RAM page. The MM guard keeps the mapping and backing alive
++            // during the copy, and the caller's exclusive kernel slice is disjoint.
++            unsafe { core::ptr::copy_nonoverlapping(p2v(paddr).as_ptr(), out.as_mut_ptr(), count) };
++            copied += count;
++        }
++
++        (copied, None)
++    }
++
+     /// To write data to the address space.
+     ///
+     /// # Arguments
+@@ -2102,3 +2161,4 @@ impl Drop for MmSpace {
+ }
+ 
+ unittest::path_mod_test!(tests, "../ut-tests/aspace.rs");
++unittest::path_mod_test!(read_user_prefix_tests, "../ut-tests/read_user_prefix.rs");
+diff --git a/mm/memspace/src/lifetime.rs b/mm/memspace/src/lifetime.rs
+index a3319ec8825eb87fd6a628c128ac9105fabbd6b6..88808f194141cbc7e972eb45ccdb69321d927d74 100644
+--- a/mm/memspace/src/lifetime.rs
++++ b/mm/memspace/src/lifetime.rs
+@@ -7,6 +7,7 @@
+ use alloc::sync::Arc;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
++use kerrno::{KError, KResult};
+ use khal::paging::MappingFlags;
+ use ksync::Mutex;
+ use memaddr::VirtAddr;
+@@ -147,6 +148,46 @@ impl MmUserHandle {
+         }
+     }
+ 
++    /// Copies the readable user-memory prefix into a kernel buffer.
++    ///
++    /// The active MM user keeps the address space alive through fault admission
++    /// waits. The MM mutex only protects each copy attempt. After waiting, the
++    /// next attempt checks the current VMA and PTE at the first uncopied byte.
++    ///
++    /// Call in sleepable task context with IRQs and preemption enabled, without
++    /// holding the MM mutex or locks needed by the backing provider.
++    ///
++    /// # Errors
++    ///
++    /// Returns [`KError::BadAddress`] when a nonempty buffer receives no bytes.
++    pub fn read_user_prefix(&self, start: VirtAddr, dst: &mut [u8]) -> KResult<usize> {
++        if dst.is_empty() {
++            return Ok(0);
++        }
++
++        let mut copied = 0;
++        loop {
++            let (bytes, retry) = self
++                .address_space
++                .lock()
++                .read_user_prefix_locked(start + copied, &mut dst[copied..]);
++            copied += bytes;
++
++            let Some(runtime) = retry else {
++                break;
++            };
++            if runtime.wait_for_fault().is_err() {
++                break;
++            }
++        }
++
++        if copied == 0 {
++            Err(KError::BadAddress)
++        } else {
++            Ok(copied)
++        }
++    }
++
+     /// Returns the immutable address-space identity.
+     pub fn mm_id(&self) -> u64 {
+         self.address_space.lock().mm_id()
+diff --git a/mm/memspace/ut-tests/read_user_prefix.rs b/mm/memspace/ut-tests/read_user_prefix.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e908ed56921b3ab0415f2d19107e60c560734d9
+--- /dev/null
++++ b/mm/memspace/ut-tests/read_user_prefix.rs
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: Apache-2.0
++// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
++// See LICENSES for license details.
++
++use alloc::sync::{Arc, Weak};
++use core::sync::atomic::{AtomicBool, Ordering};
++
++use kerrno::{KError, KResult};
++use khal::paging::{MappingFlags, PageSize, PageTableMut};
++use ksync::Mutex;
++use memaddr::{PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
++use unittest::def_test;
++
++use super::MmSpace;
++use crate::{
++    FaultContext, FileMappingInfo, ForkCloneTarget, InvalidateHandle, VmArea, VmBackingInfo,
++    VmBackingKind, VmRuntimeOps, VmRuntimeRef,
++    backend::{FaultCompletion, FaultCompletionResult, alloc_frame, map_paging_err},
++    process_lifetime::MmUserHandle,
++};
++
++#[def_test]
++fn read_user_prefix_faults_in_ram_and_stops_at_a_hole() {
++    let base = VirtAddr::from_usize(PAGE_SIZE_4K);
++    let mut space = MmSpace::new_empty_user(base, PAGE_SIZE_4K * 2).unwrap();
++    let flags = MappingFlags::USER | MappingFlags::READ;
++    space
++        .map(
++            base,
++            PAGE_SIZE_4K,
++            flags,
++            false,
++            VmRuntimeRef::new_anon_private(base, PageSize::Size4K),
++        )
++        .unwrap();
++
++    let end = base + PAGE_SIZE_4K;
++    assert!(space.page_table().query(end - 2).is_err());
++    let user = MmUserHandle::acquire(Arc::new(Mutex::new(space))).unwrap();
++    let mut buffer = [0x55; 4];
++    assert_eq!(user.read_user_prefix(end - 2, &mut buffer), Ok(2));
++    assert_eq!(buffer, [0, 0, 0x55, 0x55]);
++    assert_eq!(
++        user.read_user_prefix(end, &mut buffer),
++        Err(KError::BadAddress)
++    );
++    let invalid = VirtAddr::from_usize(usize::MAX);
++    assert_eq!(
++        user.read_user_prefix(invalid, &mut buffer),
++        Err(KError::BadAddress)
++    );
++    assert_eq!(user.read_user_prefix(invalid, &mut []), Ok(0));
++}
++
++#[def_test]
++fn read_user_prefix_rejects_non_user_unreadable_and_mmio_mappings() {
++    let base = VirtAddr::from_usize(PAGE_SIZE_4K);
++    let mut space = MmSpace::new_empty_user(base, PAGE_SIZE_4K * 4).unwrap();
++    let read = MappingFlags::USER | MappingFlags::READ;
++    for (index, flags) in [
++        MappingFlags::READ,
++        MappingFlags::USER,
++        read | MappingFlags::DEVICE,
++        read | MappingFlags::UNCACHED,
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let address = base + index * PAGE_SIZE_4K;
++        space
++            .map_linear(
++                address,
++                PhysAddr::from_usize(0x20_0000),
++                PAGE_SIZE_4K,
++                flags,
++            )
++            .unwrap();
++    }
++    let user = MmUserHandle::acquire(Arc::new(Mutex::new(space))).unwrap();
++    for index in 0..4 {
++        let address = base + index * PAGE_SIZE_4K;
++        assert_eq!(
++            user.read_user_prefix(address + 1, &mut [0; 1]),
++            Err(KError::BadAddress)
++        );
++    }
++}
++
++struct RetryFile {
++    mm: Weak<Mutex<MmSpace>>,
++    start: VirtAddr,
++    waited: AtomicBool,
++    revoke_access: bool,
++}
++
++impl VmRuntimeOps for RetryFile {
++    fn backing_info(&self) -> VmBackingInfo {
++        VmBackingInfo::new(
++            VmBackingKind::FileShared {
++                object: vmobj::VmObjectId::File(vmobj::FileObjectId::from_raw(1)),
++            },
++            PageSize::Size4K,
++        )
++    }
++
++    fn map(&self, _: VirtAddrRange, _: MappingFlags, _: &mut PageTableMut) -> KResult {
++        Ok(())
++    }
++
++    fn unmap(&self, range: VirtAddrRange, pgtbl: &mut PageTableMut) -> KResult {
++        pgtbl
++            .unmap_sparse_region(range.start, range.size(), PageSize::Size4K)
++            .map_err(map_paging_err)
++    }
++
++    fn release_for_exit(&self, _: VirtAddrRange) {}
++
++    fn protect(
++        &self,
++        range: VirtAddrRange,
++        flags: MappingFlags,
++        pgtbl: &mut PageTableMut,
++    ) -> KResult {
++        pgtbl
++            .protect_region(range.start, range.size(), flags)
++            .map_err(map_paging_err)
++    }
++
++    fn handle_fault(
++        &self,
++        _: FaultContext,
++        flags: MappingFlags,
++        pgtbl: &mut PageTableMut,
++    ) -> FaultCompletionResult {
++        if !self.waited.load(Ordering::Acquire) {
++            return Err(KError::WouldBlock);
++        }
++        let page = alloc_frame(true, PageSize::Size4K)?;
++        pgtbl.map(self.start, page, flags).map_err(map_paging_err)?;
++        Ok(FaultCompletion::from_populate((1, None)))
++    }
++
++    fn wait_for_fault(&self) -> KResult {
++        let mm = self.mm.upgrade().unwrap();
++        let mut space = mm
++            .try_lock()
++            .expect("admission waits must release the MM mutex");
++        assert!(!self.waited.swap(true, Ordering::AcqRel));
++        if self.revoke_access {
++            space.protect(self.start, PAGE_SIZE_4K, MappingFlags::empty())?;
++        }
++        Ok(())
++    }
++
++    fn relocate_for_mremap(
++        &self,
++        _: VirtAddrRange,
++        _: VirtAddr,
++        _: usize,
++        _: u64,
++        _: &Arc<Mutex<MmSpace>>,
++        _: Option<InvalidateHandle>,
++    ) -> KResult<Arc<dyn VmRuntimeOps>> {
++        Err(KError::OperationNotSupported)
++    }
++
++    fn clone_for_fork(
++        &self,
++        _: VirtAddrRange,
++        _: MappingFlags,
++        _: &mut PageTableMut,
++        _: &mut PageTableMut,
++        _: ForkCloneTarget<'_>,
++    ) -> KResult<Arc<dyn VmRuntimeOps>> {
++        Err(KError::OperationNotSupported)
++    }
++}
++
++#[def_test]
++fn read_user_prefix_waits_for_admission_and_rechecks_permissions() {
++    let base = VirtAddr::from_usize(PAGE_SIZE_4K);
++    let start = base + PAGE_SIZE_4K;
++    let flags = MappingFlags::USER | MappingFlags::READ;
++
++    for (revoke_access, expected, bytes) in
++        [(false, 4, [0, 0, 0, 0]), (true, 2, [0, 0, 0x55, 0x55])]
++    {
++        let mm = Arc::new(Mutex::new(
++            MmSpace::new_empty_user(base, 2 * PAGE_SIZE_4K).unwrap(),
++        ));
++        let runtime = Arc::new(RetryFile {
++            mm: Arc::downgrade(&mm),
++            start,
++            waited: AtomicBool::new(false),
++            revoke_access,
++        });
++        {
++            let mut space = mm.lock();
++            space
++                .map(
++                    base,
++                    PAGE_SIZE_4K,
++                    flags,
++                    false,
++                    VmRuntimeRef::new_anon_private(base, PageSize::Size4K),
++                )
++                .unwrap();
++            let vma = VmArea::new(
++                start,
++                PAGE_SIZE_4K,
++                flags,
++                flags,
++                runtime.backing_info(),
++                0,
++                Some(FileMappingInfo {
++                    offset: 0,
++                    inode: 1,
++                    path: None,
++                }),
++            );
++            space
++                .map_runtime_vma(vma, false, VmRuntimeRef::new_file_shared(runtime.clone()))
++                .unwrap();
++        }
++
++        let user = MmUserHandle::acquire(mm).unwrap();
++        let mut dst = [0x55; 4];
++        assert_eq!(user.read_user_prefix(start - 2, &mut dst), Ok(expected));
++        assert!(runtime.waited.load(Ordering::Acquire));
++        assert_eq!(dst, bytes);
++    }
++}
+diff --git a/process/kprocess/docs/design.md b/process/kprocess/docs/design.md
+index df69963f76136db02f2121cf00ca53d5e0b60874..650347d2f54dde2f454ad8d39c74143f24b976d6 100644
+--- a/process/kprocess/docs/design.md
++++ b/process/kprocess/docs/design.md
+@@ -285,6 +285,16 @@ retains init identity; orphan reparenting reserves an init relation slot.
+   real/effective/saved IDs and the target's permitted capabilities with the
+   caller's effective set, and allows effective `CAP_SYS_PTRACE` to override
+   both checks.
++- `ptrace::check_attach_fs_creds_access` supplies the open-time decision for
++  procfs task memory. It allows a same-thread-group caller and otherwise
++  checks the caller's subjective filesystem IDs and effective capabilities
++  against the target's objective credentials and dumpability. Effective
++  `CAP_SYS_PTRACE` in the target's user namespace can override those checks.
++  `Process::ptrace_address_space` pins the MM object without retaining its
++  mappings. `Process::ptrace_live_address_space` acquires an active MM user
++  for a read only if that pin still matches the inspectable binding. Exec
++  changes the binding before loading the new image and exposes
++  that binding to ptrace consumers only after committing exec credentials.
+ - In-process kernel-worker accounting (`attach_in_process_worker`,
+   `detach_in_process_worker`, `has_only_in_process_workers`) lets subsystems
+   that keep kernel-mode sibling threads — `kasyncio` workers today — detect
+diff --git a/process/kprocess/docs/security.md b/process/kprocess/docs/security.md
+index 0288c181df5d0b15b7ba0708bee891891b114e82..63294c93224e0de0ec048beeba4e81045a8148cb 100644
+--- a/process/kprocess/docs/security.md
++++ b/process/kprocess/docs/security.md
+@@ -112,6 +112,8 @@ their existing Arc ownership.
+ | `PidFd::fdinfo_pid` | Captured thread identity token and PID namespace into fdinfo `Pid:` reporting | A thread pidfd reports its tid only while `lookup::task` resolves that tid to a task whose immutable identity token equals the captured one; exit, exec leader takeover or tid reuse yields `-1`. The token is never derived from user input and cannot be forged, so a recycled tid is never reported as the original thread. The value is additionally namespace-scoped: only an observer in the thread's captured namespace or an ancestor receives the root tid, and a child/sibling observer receives `0` as `pid_nr_ns` would; process pidfds keep their per-namespace projection lookup. The printed number is a snapshot of the pid handle the pidfd retains; it cannot be recycled to another task while the pidfd lives. |
+ | `ptrace::check_read_real_creds_access` | Caller/target threads into access decision | Same-process access succeeds; otherwise caller real IDs must match target real/effective/saved IDs and target permitted capabilities must be contained in the caller's permitted set. Effective `CAP_SYS_PTRACE` overrides both checks. Failure returns OperationNotPermitted. |
+ | `ptrace::check_read_fs_creds_access` | Caller/target threads into `/proc/<pid>/fdinfo/<fd>` read authorization | Same-thread-group access succeeds; otherwise caller fsuid/fsgid must match all target real/effective/saved UID/GID values and target permitted capabilities must be contained in the caller's effective set. Effective `CAP_SYS_PTRACE` overrides both checks. Failure returns OperationNotPermitted, which procfs maps to `EACCES`. |
++| `ptrace::check_attach_fs_creds_access` | Caller/target threads into procfs task-memory open authorization | Same-thread-group access succeeds. Cross-process access uses the caller's subjective filesystem IDs and effective capabilities, the target's objective IDs and permitted capabilities, and the target's dumpability. Effective `CAP_SYS_PTRACE` in the target's user namespace can override these checks. Denial returns OperationNotPermitted. |
++| `Process::ptrace_address_space` / `Process::ptrace_live_address_space` | Previously authorized MM pin into procfs task-memory reads | The runtime lock exposes a replacement MM only after exec credentials are committed. The descriptor holds a structural pin. A read acquires an active MM user only while the pin matches the live binding. Procfs checks the binding again before exposing the read result. |
+ | Cgroup migration | Target group and authorization callback into membership transaction | Requires published members/source, runs callback under stable process cgroup gate, then delegates atomic group migration. Callback decides filesystem-owned authorization. |
+ | Current-thread and credential helpers | Current TaskInner into a Thread/credential view | Dereference/downcast requires a user runtime. Read-only helpers (`with_current_user_thread`, PID/TID accessors) borrow the current task instead of cloning a task handle, so hot syscall paths add no reference-count traffic. `current_fs_context` alone falls back to initial fs for kernel tasks. Commit asserts no subjective override before replacing both credential pointers. |
+ | `Process::address_space` / mapping closure | Runtime active-mm handle into MM operations | Refuses missing runtime/mm user with NoSuchProcess. `LiveAddressSpace` retains an active user; MM owns address/range checks. |
+diff --git a/process/kprocess/src/process/runtime_access.rs b/process/kprocess/src/process/runtime_access.rs
+index ea360063721b406a1d93f76393362ebe942aec94..1c5e0d51156b96f48a1efc99f7d89b0b0855ef9b 100644
+--- a/process/kprocess/src/process/runtime_access.rs
++++ b/process/kprocess/src/process/runtime_access.rs
+@@ -78,6 +78,19 @@ impl LiveAddressSpace {
+         self.mm_user.resolve_page_fault(address, flags)
+     }
+ 
++    /// Copies a readable user-memory prefix on the captured MM.
++    ///
++    /// May wait for fault admission without holding the MM mutex. Requires
++    /// sleepable task context without MM or backing-provider locks. Permission
++    /// and mapping checks are repeated before each retry.
++    ///
++    /// # Errors
++    ///
++    /// Returns [`KError::BadAddress`] when a nonempty buffer receives no bytes.
++    pub fn read_user_prefix(&self, start: VirtAddr, dst: &mut [u8]) -> KResult<usize> {
++        self.mm_user.read_user_prefix(start, dst)
++    }
++
+     /// Runs a mapping operation while holding the live mm user capability.
+     ///
+     /// # Examples
+@@ -523,6 +536,28 @@ impl Process {
+             .and_then(|runtime| runtime.address_space().ok_or(KError::NoSuchProcess))
+     }
+ 
++    /// Pins the active MM object for ptrace-style access without keeping its mappings alive.
++    ///
++    /// A missing or detached MM, or an exec image whose credentials are still
++    /// being installed, returns `None`. A cross-process consumer must capture
++    /// this pin before authorizing the caller. A descriptor must retain the
++    /// original pin to pass to [Self::ptrace_live_address_space] on reads.
++    pub fn ptrace_address_space(&self) -> Option<Arc<Mutex<MmSpace>>> {
++        self.runtime().ok()?.ptrace_address_space()
++    }
++
++    /// Acquires an active MM user for a previously authorized address-space pin.
++    ///
++    /// Returns `None` after detachment, on an image mismatch, or while exec
++    /// credentials are pending. Call from a sleepable context because releasing
++    /// the returned handle can clear the mappings if it is the last MM user.
++    pub fn ptrace_live_address_space(
++        &self,
++        expected: &Arc<Mutex<MmSpace>>,
++    ) -> Option<LiveAddressSpace> {
++        self.runtime().ok()?.ptrace_live_address_space(expected)
++    }
++
+     /// Returns the total size of the process's mapped virtual memory in bytes.
+     ///
+     /// This is the sum of all VMA lengths, matching Linux `mm->total_vm`-based
+diff --git a/process/kprocess/src/process_runtime/mod.rs b/process/kprocess/src/process_runtime/mod.rs
+index ff996abc535edc5b3b50ce07932decb6e754d57b..bf370bfe60efc60f1781147318b27b1c093fba5c 100644
+--- a/process/kprocess/src/process_runtime/mod.rs
++++ b/process/kprocess/src/process_runtime/mod.rs
+@@ -418,6 +418,21 @@ impl ProcessRuntime {
+         self.runtime_state.address_space()
+     }
+ 
++    pub(crate) fn ptrace_address_space(&self) -> Option<Arc<Mutex<memspace::MmSpace>>> {
++        self.runtime_state.ptrace_address_space()
++    }
++
++    pub(crate) fn ptrace_live_address_space(
++        &self,
++        expected: &Arc<Mutex<memspace::MmSpace>>,
++    ) -> Option<LiveAddressSpace> {
++        self.runtime_state.ptrace_live_address_space(expected)
++    }
++
++    pub(crate) fn publish_exec_mm_for_ptrace(&self) {
++        self.runtime_state.publish_exec_mm_for_ptrace();
++    }
++
+     /// Returns the pinned address-space object for teardown-state observation.
+     #[cfg(unittest)]
+     pub(crate) fn pinned_address_space_for_teardown_observation(
+diff --git a/process/kprocess/src/process_runtime/runtime_state.rs b/process/kprocess/src/process_runtime/runtime_state.rs
+index 1ccd5ab3cb19692a3ed5c285e4ad0ccb9b84a1ab..358116348e4235994d91c00894a2fdca2a9bd313 100644
+--- a/process/kprocess/src/process_runtime/runtime_state.rs
++++ b/process/kprocess/src/process_runtime/runtime_state.rs
+@@ -29,6 +29,7 @@ struct ProcessAddressSpace {
+     /// Keeps the address-space object pinned for runtime-lifetime observers.
+     mm_pin: MmPin,
+     mm_user: Option<MmUserHandle>,
++    is_exec_cred_pending: bool,
+     mm_id: u64,
+     mm_cpu_residency: MmCpuResidencyRef,
+     heap_top: Arc<AtomicUsize>,
+@@ -105,6 +106,7 @@ impl ProcessAddressSpace {
+         Self {
+             mm_pin,
+             mm_user: Some(mm_user),
++            is_exec_cred_pending: false,
+             mm_id,
+             mm_cpu_residency,
+             heap_top: Arc::new(AtomicUsize::new(user_heap_base)),
+@@ -162,6 +164,30 @@ impl ProcessRuntimeState {
+         Some(LiveAddressSpace::new(mm_user, binding.heap_top.clone()))
+     }
+ 
++    pub(super) fn ptrace_address_space(&self) -> Option<Arc<Mutex<MmSpace>>> {
++        let binding = self.address_space.lock();
++        if binding.is_exec_cred_pending || binding.mm_user.is_none() {
++            return None;
++        }
++        Some(binding.mm_pin.address_space().clone())
++    }
++
++    pub(super) fn ptrace_live_address_space(
++        &self,
++        expected: &Arc<Mutex<MmSpace>>,
++    ) -> Option<LiveAddressSpace> {
++        let binding = self.address_space.lock();
++        if binding.is_exec_cred_pending || !Arc::ptr_eq(binding.mm_pin.address_space(), expected) {
++            return None;
++        }
++        let mm_user = binding.mm_user.as_ref()?.clone_user_unless_zero()?;
++        Some(LiveAddressSpace::new(mm_user, binding.heap_top.clone()))
++    }
++
++    pub(super) fn publish_exec_mm_for_ptrace(&self) {
++        self.address_space.lock().is_exec_cred_pending = false;
++    }
++
+     /// Releases this runtime's address-space user and clears mappings for the last user.
+     pub(super) fn exit_mm(&self) -> bool {
+         // Final release may lock the MM and tear down mappings; keep it outside
+@@ -226,8 +252,9 @@ impl ProcessRuntimeState {
+ /// No borrowed saved task context may span this call.
+ /// `new` must originate from `MmSpace::new_user_empty`, retain valid kernel
+ /// mappings, and remain user-empty. After success the caller must reset old
+-/// user registrations immediately, then complete loading/context reset or
+-/// take fatal exit; it must never resume the old user context. Kernel sleeping
++/// user registrations immediately, then complete loading, credential commit,
++/// and context reset or take fatal exit. It must never resume the old user
++/// context. Kernel sleeping
+ /// during displaced-owner release must not dispatch user signals or cleanup
+ /// using old registrations against the new MM.
+ pub unsafe fn replace_current_address_space(
+@@ -246,7 +273,9 @@ pub unsafe fn replace_current_address_space(
+     }
+     let runtime = thread.process_runtime();
+     let user = MmSpace::acquire_user(Arc::new(Mutex::new(new))).ok_or(KError::NoSuchProcess)?;
+-    let candidate = ProcessAddressSpace::new(user, kaddr_layout::USER_HEAP_BASE);
++    let mut candidate = ProcessAddressSpace::new(user, kaddr_layout::USER_HEAP_BASE);
++    // The loader can populate the new MM before exec publishes its credentials.
++    candidate.is_exec_cred_pending = true;
+     let displaced = {
+         let mut binding = runtime.runtime_state.address_space.lock();
+         if binding.mm_user.is_none() {
+diff --git a/process/kprocess/src/ptrace.rs b/process/kprocess/src/ptrace.rs
+index 73502eeb7bad0470b620c5e047a8ce926f108cfc..0b92cd46bbc93d4753fdbd4ab92523b478273280 100644
+--- a/process/kprocess/src/ptrace.rs
++++ b/process/kprocess/src/ptrace.rs
+@@ -29,7 +29,7 @@ pub fn check_read_real_creds_access(caller: &Thread, target: &Thread) -> KResult
+         return Ok(());
+     }
+ 
+-    check_cross_process_access(caller, target, PtraceAccessMode::RealCreds)
++    check_cross_process_access(&caller.real_cred(), target, PtraceAccessMode::RealCreds)
+ }
+ 
+ /// `PTRACE_MODE_READ_FSCREDS` semantics -- what Linux's `/proc/<pid>/fdinfo`
+@@ -49,7 +49,7 @@ pub fn check_read_fs_creds_access(caller: &Thread, target: &Thread) -> KResult<(
+         return Ok(());
+     }
+ 
+-    check_cross_process_access(caller, target, PtraceAccessMode::FsCreds)
++    check_cross_process_access(&caller.real_cred(), target, PtraceAccessMode::FsCreds)
+ }
+ 
+ /// Checks Linux `PTRACE_MODE_ATTACH_REALCREDS` semantics for attaching to
+@@ -69,7 +69,25 @@ pub fn check_attach_real_creds_access(caller: &Thread, target: &Thread) -> KResu
+         return Ok(());
+     }
+ 
+-    check_cross_process_access(caller, target, PtraceAccessMode::Attach)
++    check_cross_process_access(&caller.real_cred(), target, PtraceAccessMode::Attach)
++}
++
++/// Checks Linux `PTRACE_MODE_ATTACH_FSCREDS` for an open of `/proc/<pid>/mem`.
++///
++/// For a different thread group, the caller's subjective filesystem IDs and
++/// effective capability set must pass the identity and capability checks. A
++/// non-dumpable target additionally requires effective `CAP_SYS_PTRACE` in
++/// the target's user namespace.
++///
++/// # Errors
++///
++/// Returns [`KError::OperationNotPermitted`] when cross-process access is denied.
++pub fn check_attach_fs_creds_access(caller: &Thread, target: &Thread) -> KResult<()> {
++    if Arc::ptr_eq(caller.process(), target.process()) {
++        return Ok(());
++    }
++
++    check_cross_process_access(&caller.subjective_cred(), target, PtraceAccessMode::FsCreds)
+ }
+ 
+ /// Applies the cross-thread-group access protocol shared by every ptrace mode.
+@@ -78,22 +96,21 @@ pub fn check_attach_real_creds_access(caller: &Thread, target: &Thread) -> KResu
+ /// capability subset rules, so a non-dumpable target is only reachable with
+ /// `CAP_SYS_PTRACE` over its user namespace.
+ fn check_cross_process_access(
+-    caller: &Thread,
++    caller: &Cred,
+     target: &Thread,
+     mode: PtraceAccessMode,
+ ) -> KResult<()> {
+-    let caller_cred = caller.real_cred();
+     let target_cred = target.real_cred();
+     if target
+         .process()
+         .dumpable()
+         .unwrap_or(crate::DUMPABLE_DISABLED)
+         != crate::DUMPABLE_USER
+-        && !caller_cred.has_cap_in(target_cred.user_ns(), CAP_SYS_PTRACE)
++        && !caller.has_cap_in(target_cred.user_ns(), CAP_SYS_PTRACE)
+     {
+         return Err(KError::OperationNotPermitted);
+     }
+-    check_cross_process_read_access(&caller_cred, &target_cred, mode)
++    check_cross_process_read_access(caller, &target_cred, mode)
+ }
+ 
+ /// Identity and capability-subset layer of the access protocol.
+diff --git a/process/kprocess/src/thread/core.rs b/process/kprocess/src/thread/core.rs
+index af46ab151626d88f18be338103740c3a45c8f480..b3c33b3ed8d27d0379304692a0e84e4793502f6c 100644
+--- a/process/kprocess/src/thread/core.rs
++++ b/process/kprocess/src/thread/core.rs
+@@ -742,7 +742,7 @@ impl Thread {
+         self.real_cred.read().clone()
+     }
+ 
+-    pub(super) fn subjective_cred(&self) -> Arc<Cred> {
++    pub(crate) fn subjective_cred(&self) -> Arc<Cred> {
+         self.cred.read().clone()
+     }
+ 
+diff --git a/process/kprocess/src/thread/current.rs b/process/kprocess/src/thread/current.rs
+index 3a81973dbfe8ca9a30f082b4cbd4703c81cfbbe4..ca9351ed478136e9a5b985fdf1f666329cc88d9c 100644
+--- a/process/kprocess/src/thread/current.rs
++++ b/process/kprocess/src/thread/current.rs
+@@ -57,6 +57,7 @@ impl CurrentThread {
+             crate::DUMPABLE_USER
+         };
+         self.commit_cred_with_dumpable(cred, Some(dumpable));
++        self.process_runtime().publish_exec_mm_for_ptrace();
+     }
+ }
+ 
+diff --git a/process/kprocess/ut-tests/ptrace.rs b/process/kprocess/ut-tests/ptrace.rs
+index de06a4c57cf0615dd46f9e3c3b866c057d1069ec..a632325d5ea23e931dec131f2d07e6d7372e52f0 100644
+--- a/process/kprocess/ut-tests/ptrace.rs
++++ b/process/kprocess/ut-tests/ptrace.rs
+@@ -2,11 +2,14 @@
+ // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+ // See LICENSES for license details.
+ 
++use alloc::sync::Arc;
++
+ use kcred::{CAP_SYS_NICE, CAP_SYS_PTRACE, CapSet, CapSets, Cred, PtraceAccessMode};
+ use kerrno::KError;
+ use unittest::{assert, assert_eq, def_test};
+ 
+-use super::check_cross_process_read_access;
++use super::{check_attach_fs_creds_access, check_cross_process_read_access};
++use crate::AsThread;
+ 
+ fn root_with_capabilities(effective: CapSet, permitted: CapSet) -> Cred {
+     let mut credentials = Cred::root();
+@@ -21,9 +24,7 @@ fn matching_real_credentials_allow_cross_process_read() {
+     let caller = Cred::new(1000, 100);
+     let target = Cred::new(1000, 100);
+ 
+-    assert!(
+-        check_cross_process_read_access(&caller, &target, PtraceAccessMode::RealCreds).is_ok()
+-    );
++    assert!(check_cross_process_read_access(&caller, &target, PtraceAccessMode::RealCreds).is_ok());
+ }
+ 
+ #[def_test]
+@@ -40,8 +41,12 @@ fn mismatched_real_credentials_deny_cross_process_read() {
+ #[def_test]
+ fn privileged_credentials_allow_cross_process_read() {
+     assert!(
+-        check_cross_process_read_access(&Cred::root(), &Cred::new(1000, 100), PtraceAccessMode::RealCreds)
+-            .is_ok()
++        check_cross_process_read_access(
++            &Cred::root(),
++            &Cred::new(1000, 100),
++            PtraceAccessMode::RealCreds
++        )
++        .is_ok()
+     );
+ }
+ 
+@@ -75,7 +80,92 @@ fn effective_cap_sys_ptrace_allows_cross_process_read() {
+     );
+     let target = Cred::new(2000, 200);
+ 
+-    assert!(
+-        check_cross_process_read_access(&caller, &target, PtraceAccessMode::RealCreds).is_ok()
++    assert!(check_cross_process_read_access(&caller, &target, PtraceAccessMode::RealCreds).is_ok());
++}
++
++fn attach_test_task(pid: u32, credentials: Cred) -> ktask::KtaskRef {
++    let mm = memspace::MmSpace::new_user_empty().unwrap();
++    let (_, task) = crate::tests::process_with_address_space(pid, Arc::new(ksync::Mutex::new(mm)));
++    let task = ktask::prepare_task(task);
++    task.as_thread().replace_cred_for_test(credentials);
++    task
++}
++
++#[def_test(user, serial)]
++fn attach_fs_creds_allows_same_thread_group() {
++    let caller = crate::current_user_thread();
++    caller.commit_creds(Cred::new(1000, 100));
++    let (thread, identity) = caller.prepare_thread_clone().unwrap().into_parts();
++    let sibling = ktask::prepare_task(ktask::TaskInner::new_user(
++        ktask::PreparedTaskEntry::new_nowait(|| {}).unwrap(),
++        "ptrace-attach-sibling".into(),
++        identity,
++        thread,
++    ));
++    let target = sibling.as_thread();
++    target.replace_cred_for_test(Cred::new(2000, 200));
++    caller
++        .process()
++        .set_dumpable(crate::DUMPABLE_DISABLED)
++        .unwrap();
++    assert_eq!(check_attach_fs_creds_access(&caller, target), Ok(()));
++}
++
++#[def_test(serial)]
++fn attach_fs_creds_checks_filesystem_ids() {
++    let mut cred = Cred::root();
++    cred.set_fsuid(1000);
++    cred.set_fsgid(100);
++    cred.set_capabilities(CapSets::new(CapSet::EMPTY, CapSet::EMPTY, CapSet::EMPTY))
++        .unwrap();
++    assert_eq!((cred.ruid(), cred.rgid()), (0, 0));
++    assert_eq!((cred.fsuid(), cred.fsgid()), (1000, 100));
++    let caller = attach_test_task(8190, cred);
++    let target = attach_test_task(8191, Cred::new(1000, 100));
++    let caller = caller.as_thread();
++    let target = target.as_thread();
++    target.process().set_dumpable(crate::DUMPABLE_USER).unwrap();
++    assert_eq!(check_attach_fs_creds_access(caller, target), Ok(()));
++
++    target.replace_cred_for_test(Cred::new(1000, 200));
++    target.process().set_dumpable(crate::DUMPABLE_USER).unwrap();
++    assert_eq!(
++        check_attach_fs_creds_access(caller, target),
++        Err(KError::OperationNotPermitted)
++    );
++}
++
++#[def_test(serial)]
++fn attach_fs_creds_denies_non_dumpable_target() {
++    let caller = attach_test_task(8190, Cred::new(1000, 100));
++    let target = attach_test_task(8191, Cred::new(1000, 100));
++    let target = target.as_thread();
++    target
++        .process()
++        .set_dumpable(crate::DUMPABLE_DISABLED)
++        .unwrap();
++    assert_eq!(
++        check_attach_fs_creds_access(caller.as_thread(), target),
++        Err(KError::OperationNotPermitted)
++    );
++}
++
++#[def_test(serial)]
++fn attach_fs_creds_allows_effective_cap_sys_ptrace_override() {
++    let ptrace = CapSet::from_bits(1 << CAP_SYS_PTRACE);
++    let caller = attach_test_task(8190, root_with_capabilities(ptrace, ptrace));
++    let target = attach_test_task(8191, Cred::new(1000, 100));
++    let caller = caller.as_thread();
++    let target = target.as_thread();
++    target
++        .process()
++        .set_dumpable(crate::DUMPABLE_DISABLED)
++        .unwrap();
++    assert_eq!(check_attach_fs_creds_access(caller, target), Ok(()));
++
++    caller.replace_cred_for_test(root_with_capabilities(CapSet::EMPTY, ptrace));
++    assert_eq!(
++        check_attach_fs_creds_access(caller, target),
++        Err(KError::OperationNotPermitted)
+     );
+ }
