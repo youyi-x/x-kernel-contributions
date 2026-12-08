@@ -1,6 +1,6 @@
 # x-kernel 贡献归档（gitee openkylin/x-kernel）
 
-作者：**xitoulaoxi-oss**（Gitee 账号 `xyy12589865`，<https://gitee.com/xyy12589865/projects>）
+作者：[youyi-x（GitHub）](https://github.com/youyi-x) · [xyy12589865（Gitee）](https://gitee.com/xyy12589865)
 
 本仓库是其向 [openkylin/x-kernel](https://gitee.com/openkylin/x-kernel) 提交的全部 Pull Request 归档，
 **无论是否已并入上游**，每个 PR 都保留完整补丁（可直接 `git apply`）。
@@ -32,7 +32,7 @@
 
 ## 说明
 
-- **!1039 / !1050 / !1059 已并入上游 main**（squash 合并，提交作者保留为 `xitoulaoxi-oss`）。
+- **!1039 / !1050 / !1059 已并入上游 main**（squash 合并）。
 - **!1035 / !1049 仍在评审中**（未合并）。
 - **!1058 已关闭**：复核确认其在当前 main 上是空操作（tmpfs 根 inode 在基线 `d3a6ec9` 就已按 `0o1777` 构造），故未合入。
 - 补丁文件是 PR 相对其 base 的完整 diff，应用示例：

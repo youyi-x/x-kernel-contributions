@@ -5,7 +5,7 @@
 
 ## 0. 准备
 
-目标账号：**xitoulaoxi-oss**（<https://github.com/xitoulaoxi-oss>）
+目标账号：[youyi-x](https://github.com/youyi-x)。贡献归档已发布到 [x-kernel-contributions](https://github.com/youyi-x/x-kernel-contributions)。以下步骤适用于首次导入。
 
 ## 1. 建仓库（网页最快）
 
@@ -20,7 +20,7 @@
 
 ```powershell
 cd <拷过去的路径>\x-kernel-contributions
-git remote add github https://github.com/xitoulaoxi-oss/x-kernel-contributions.git
+git remote add github https://github.com/youyi-x/x-kernel-contributions.git
 git branch -M main
 git push -u github main
 ```
@@ -30,16 +30,18 @@ git push -u github main
 ```powershell
 git clone x-kernel-contributions.bundle x-kernel-contributions
 cd x-kernel-contributions
-git remote set-url origin https://github.com/xitoulaoxi-oss/x-kernel-contributions.git
+git remote set-url origin https://github.com/youyi-x/x-kernel-contributions.git
 git push -u origin main
 ```
 
 ## 3. 如果你更想镜像整个 fork（可选，重）
 
+先在自己的 GitHub 账号下创建一个空镜像仓库。下例使用仓库名 `x-kernel`。
+
 ```powershell
 git clone --mirror https://gitee.com/xyy12589865/x-kernel.git x-kernel.git
 cd x-kernel.git
-git remote set-url --push origin https://github.com/xitoulaoxi-oss/x-kernel.git
+git remote set-url --push origin https://github.com/youyi-x/x-kernel.git
 git push --mirror
 ```
 
