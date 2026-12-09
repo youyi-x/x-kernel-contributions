@@ -1,5 +1,7 @@
 # x-kernel 贡献归档（gitee openkylin/x-kernel）
 
+截至 2026-12-09，本归档中有 **8 个 PR 已合入 openKylin x-kernel 上游 `main`**。
+
 作者：[youyi-x（GitHub）](https://github.com/youyi-x) · [xyy12589865（Gitee）](https://gitee.com/xyy12589865)
 
 本仓库是其向 [openkylin/x-kernel](https://gitee.com/openkylin/x-kernel) 提交的全部 Pull Request 归档，
@@ -8,13 +10,17 @@
 生成方式：逐 PR 从 Gitee 取 `https://gitee.com/openkylin/x-kernel/pulls/<编号>.diff`，原样保存；
 合入状态以 Gitee PR 为准，合并提交在上游 `main` 的历史中核对。
 
+## English overview
+
+This repository archives patches submitted by youyi-x to [openKylin x-kernel](https://gitee.com/openkylin/x-kernel). **Eight pull requests have been merged upstream**, covering Linux-compatible DRM/KMS, virtio-gpu capability queries, AArch64 ELF loading, physical-page mapping accounting, ext4/JBD2 journal writes, and TCP keepalive. The table links to each original Gitee PR and its archived patch.
+
 ## 总览
 
 | PR | 标题 | 状态 | 源分支 | 文件数 | 上游合并提交 | 补丁 |
 |---|---|---|---|---|---|---|
-| [!1035](https://gitee.com/openkylin/x-kernel/pulls/1035) | aarch64: allow EL0 reads of CTR_EL0 (clear SCTLR_EL1.UCT/UCI) | open | `pr-a-aarch64-sctlr-uct-uci` | 1 | — | [patch](patches/!1035-aarch64-sctlr-uct-uci.patch) |
+| [!1035](https://gitee.com/openkylin/x-kernel/pulls/1035) | aarch64: allow EL0 reads of CTR_EL0 (clear SCTLR_EL1.UCT/UCI) | closed | `pr-a-aarch64-sctlr-uct-uci` | 1 | — | [patch](patches/!1035-aarch64-sctlr-uct-uci.patch) |
 | [!1039](https://gitee.com/openkylin/x-kernel/pulls/1039) | io/drmdevice: legacy ADDFB, MODE_CURSOR and SET_CLIENT_CAP semantics | merged | `pr-b-drm-legacy-modeset` | 6 | `1614cdf2 (2026-10-18)` | [patch](patches/!1039-drm-legacy-modeset.patch) |
-| [!1049](https://gitee.com/openkylin/x-kernel/pulls/1049) | net/knet: accept TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT | open | `pr-c-tcp-keepalive` | 4 | — | [patch](patches/!1049-knet-tcp-keepalive.patch) |
+| [!1049](https://gitee.com/openkylin/x-kernel/pulls/1049) | net/knet: accept TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT | closed | `pr-c-tcp-keepalive` | 4 | — | [patch](patches/!1049-knet-tcp-keepalive.patch) |
 | [!1050](https://gitee.com/openkylin/x-kernel/pulls/1050) | io/drmdevice: implement MODE_SETPROPERTY and MODE_OBJ_SETPROPERTY | merged | `pr-g-drm-set-property` | 5 | `8fd7a457 (2026-10-18)` | [patch](patches/!1050-drm-set-property.patch) |
 | [!1058](https://gitee.com/openkylin/x-kernel/pulls/1058) | fs/boot: mount tmpfs with the modes Linux uses (1777 for /dev/shm and /tmp) | closed (not merged) | `pr-d-tmpfs-modes` | 1 | — | [patch](patches/!1058-boot-tmpfs-modes.patch) |
 | [!1059](https://gitee.com/openkylin/x-kernel/pulls/1059) | io/drmdevice: implement GEM_CLOSE and MODE_CLOSEFB | merged | `pr-f-gem-close-closefb` | 5 | `731fe7cc (2026-10-19)` | [patch](patches/!1059-drm-gem-close-closefb.patch) |
@@ -32,8 +38,9 @@
 
 ## 说明
 
-- **!1039 / !1050 / !1059 已并入上游 main**（squash 合并）。
-- **!1035 / !1049 仍在评审中**（未合并）。
+- 上表列出已合入 PR 的上游提交。**!1039 / !1050 / !1059** 使用 squash 合并。
+- **!1035** 于 2026-12-03 关闭。上游评审确认相关 AArch64 变更已由 [!1113](https://gitee.com/openkylin/x-kernel/pulls/1113) 完成。
+- **!1049** 于 2026-11-02 关闭。维护者基于当时的 `main` 重新实现相关 TCP keepalive 选项，后续 [!1211](https://gitee.com/openkylin/x-kernel/pulls/1211) 已合入。
 - **!1058 已关闭**：复核确认其在当前 main 上是空操作（tmpfs 根 inode 在基线 `d3a6ec9` 就已按 `0o1777` 构造），故未合入。
 - 补丁文件是 PR 相对其 base 的完整 diff，应用示例：
   ```sh
@@ -59,7 +66,7 @@
 
 ## 各 PR 一句话说明
 
-- **!1035** — aarch64 启动时清除 `SCTLR_EL1.UCT/UCI`，让 EL0 读 `CTR_EL0` 与缓存维护指令不再被陷入（否则 libgcc 缓存同步路径在用户态触发 SIGILL）。
+- **!1035** — 提案允许 AArch64 EL0 读取 `CTR_EL0` 并执行缓存维护指令，以解决 libgcc 缓存同步路径的用户态 SIGILL。
 - **!1039** — 补齐 legacy 模式设置路径：`ADDFB`(0xAE)、`MODE_CURSOR`/`CURSOR2`、`SET_CLIENT_CAP` 语义、`CREATE_DUMB` 接受 24bpp、`DIRTYFB` 未知 fb 返回 `ENOENT`，并附用户态 ABI 回归包。
 - **!1049** — `net/knet` 接受 `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`，其中 `KEEPIDLE` 真正接到 keep-alive 定时器。
 - **!1050** — 新增 `MODE_SETPROPERTY`(0xAB) 与 `MODE_OBJ_SETPROPERTY`(0xBA)，按 Linux errno 语义实现，带 `abi-tests/drm-set-property` 回归包与提交串行化（`commit_lock`）。
