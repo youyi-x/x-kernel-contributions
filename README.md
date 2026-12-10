@@ -1,6 +1,6 @@
 # x-kernel 贡献归档（gitee openkylin/x-kernel）
 
-截至 2026-12-09，本归档中有 **8 个 PR 已合入 openKylin x-kernel 上游 `main`**。
+截至 2026-12-10，本归档中有 **9 个 PR 已合入 openKylin x-kernel 上游 `main`**。
 
 作者：[youyi-x（GitHub）](https://github.com/youyi-x) · [xyy12589865（Gitee）](https://gitee.com/xyy12589865)
 
@@ -12,7 +12,7 @@
 
 ## English overview
 
-This repository archives patches submitted by youyi-x to [openKylin x-kernel](https://gitee.com/openkylin/x-kernel). **Eight pull requests have been merged upstream**, covering Linux-compatible DRM/KMS, virtio-gpu capability queries, AArch64 ELF loading, physical-page mapping accounting, ext4/JBD2 journal writes, and TCP keepalive. The table links to each original Gitee PR and its archived patch.
+This repository archives patches submitted by youyi-x to [openKylin x-kernel](https://gitee.com/openkylin/x-kernel). **Nine pull requests have been merged upstream**, covering Linux-compatible DRM/KMS, virtio-gpu capability queries, AArch64 ELF loading, physical-page mapping accounting, procfs supplementary group reporting, ext4/JBD2 journal writes, and TCP keepalive. The table links to each original Gitee PR and its archived patch.
 
 ## 总览
 
@@ -26,7 +26,7 @@ This repository archives patches submitted by youyi-x to [openKylin x-kernel](ht
 | [!1059](https://gitee.com/openkylin/x-kernel/pulls/1059) | io/drmdevice: implement GEM_CLOSE and MODE_CLOSEFB | merged | `pr-f-gem-close-closefb` | 5 | `731fe7cc (2026-10-19)` | [patch](patches/!1059-drm-gem-close-closefb.patch) |
 | [!1580](https://gitee.com/openkylin/x-kernel/pulls/1580) | fix(kext4): fall back to single-block journal writes on allocation failure | merged | `fix/t26-jbd2-fallible-batch` | 4 | `7d6b004b8 (2026-12-07)` | [patch](patches/!1580-kext4-jbd2-low-memory.patch) |
 | [!1581](https://gitee.com/openkylin/x-kernel/pulls/1581) | fix(arm64): allow high ELF load segments below the fixed heap | merged | `fix/t26-arm64-elf-layout` | 2 | `79c3ca672 (2026-12-07)` | [patch](patches/!1581-arm64-high-elf.patch) |
-| [!1582](https://gitee.com/openkylin/x-kernel/pulls/1582) | feat(procfs): expose supplementary groups in task status | open | `feat/proc-status-groups` | 4 | — | [patch](patches/!1582-proc-status-groups.patch) |
+| [!1582](https://gitee.com/openkylin/x-kernel/pulls/1582) | feat(procfs): expose supplementary groups in task status | merged | `feat/proc-status-groups` | 4 | [`9684776a6`](https://gitee.com/openkylin/x-kernel/commit/9684776a634ff9ebff5baea419aa78448eee8efb) (2026-12-09) | [patch](patches/!1582-proc-status-groups.patch) |
 | [!1583](https://gitee.com/openkylin/x-kernel/pulls/1583) | feat(mm): account for user mappings of physical pages | merged | `feat/user-page-mapcount` | 12 | `83a46bf5a (2026-12-07)` | [patch](patches/!1583-user-page-mapcount.patch) |
 | [!1584](https://gitee.com/openkylin/x-kernel/pulls/1584) | fix(drm): copy available virtio-gpu capset prefix into larger user buffers | merged | `fix/virtgpu-capset-buffer-size` | 8 | `d6033d6ba (2026-12-07)` | [patch](patches/!1584-virtgpu-capsets.patch) |
 | [!1585](https://gitee.com/openkylin/x-kernel/pulls/1585) | fix(knet): allow updating TCP_KEEPIDLE before connect when keepalive is enabled | merged | `fix/tcp-keepidle-before-connect` | 6 | `c0ecd2b6c (2026-12-07)` | [patch](patches/!1585-tcp-keepidle.patch) |
